@@ -49,6 +49,12 @@ final class GuideCache: @unchecked Sendable {
     }
 }
 
+enum Engine: String, CaseIterable, Identifiable {
+    case offline, flux
+    var id: String { rawValue }
+    var name: String { self == .offline ? "Офлайн (безкоштовно)" : "FLUX Fill (платно)" }
+}
+
 enum EditMode: String, CaseIterable, Identifiable {
     case expand, fill
     var id: String { rawValue }
@@ -72,6 +78,20 @@ final class AppModel: ObservableObject {
     /// Neural structure guide (LaMa) + patch texture; off = patches only.
     @Published var useSmartMode: Bool = LaMaGuide.shared.isAvailable
     var smartModeAvailable: Bool { LaMaGuide.shared.isAvailable }
+    /// Offline engine, or the paid FLUX Fill service.
+    @Published var engine: Engine = Engine(rawValue: UserDefaults.standard.string(forKey: "engine") ?? "") ?? .offline {
+        didSet { UserDefaults.standard.set(engine.rawValue, forKey: "engine") }
+    }
+    /// Optional description of what should appear (FLUX only).
+    @Published var prompt: String = ""
+    /// Bumped when the API key changes so views refresh.
+    @Published private(set) var keyVersion = 0
+    var fluxReady: Bool { _ = keyVersion; return FluxClient.hasKey }
+    func setFluxKey(_ key: String) {
+        Keychain.set(key.trimmingCharacters(in: .whitespacesAndNewlines), account: FluxClient.keychainAccount)
+        keyVersion += 1
+    }
+
     /// How many variants one click produces.
     @Published var variantCount: Int = 3
 
@@ -271,6 +291,12 @@ final class AppModel: ObservableObject {
     /// presets and random seeds; each is added to the strip as soon as it is ready.
     func run(count: Int? = nil) {
         guard canRun, let source else { return }
+        if engine == .flux && !fluxReady {
+            errorMessage = "Щоб генерувати через FLUX, додайте ключ API: Resizer → Налаштування (⌘,)."
+            return
+        }
+        let useFlux = engine == .flux
+        let promptText = prompt
         let fill = mode == .fill
         let fillHole: [Bool]? = fill ? mask.hole : nil
         let rect = fill ? CGRect(x: 0, y: 0, width: source.width, height: source.height) : placement
@@ -285,7 +311,7 @@ final class AppModel: ObservableObject {
         let jobs: [(style: VariantStyle, seed: UInt64)] = (0..<n).map { i in
             (styles[(offset + i) % styles.count], UInt64.random(in: 1...UInt64.max))
         }
-        let smart = useSmartMode && smartModeAvailable
+        let smart = !useFlux && useSmartMode && smartModeAvailable
         let key = historyKey
 
         let flag = CancelFlag()
@@ -335,7 +361,28 @@ final class AppModel: ObservableObject {
                         }
                     }
                     let filled: RGBImage
-                    if let fillHole {
+                    if useFlux {
+                        let canvas: RGBImage
+                        let hole: [Bool]
+                        if let fillHole {
+                            canvas = rgb
+                            hole = fillHole
+                        } else {
+                            let c = Outpainter.canvas(source: rgb, width: W, height: H,
+                                                      originX: Int(rect.minX), originY: Int(rect.minY))
+                            canvas = c.image
+                            hole = c.hole
+                        }
+                        await model.updateProgress(Double(i) / Double(n), flag: flag)
+                        filled = try await FluxClient.fill(
+                            canvas: canvas, hole: hole, prompt: promptText, seed: job.seed,
+                            isCancelled: { flag.isCancelled },
+                            status: { text in
+                                let t = n > 1 ? "Варіант \(i + 1) з \(n) · \(text)" : text
+                                Task { @MainActor in model.setStage(t, flag: flag) }
+                            })
+                        report(1)
+                    } else if let fillHole {
                         filled = try Outpainter.inpaint(
                             image: rgb, hole: fillHole, options: options, guide: guideProvider,
                             progress: report, isCancelled: { flag.isCancelled })
@@ -349,7 +396,7 @@ final class AppModel: ObservableObject {
                     guard let image = filled.makeCGImage() else { continue }
                     let info = GenerationInfo(id: UUID(), date: Date(), width: W, height: H, smart: smart,
                                               style: job.style, seed: job.seed, favorite: false,
-                                              kind: fill ? "fill" : "expand")
+                                              kind: fill ? "fill" : "expand", engine: useFlux ? "flux" : nil)
                     if let key { try? HistoryStore.saveImage(image, key: key, id: info.id) }
                     let thumb = ImageFiles.thumbnail(of: image)
                     await model.add(Generation(info: info, thumbnail: thumb), image: image,

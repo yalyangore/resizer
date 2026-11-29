@@ -53,10 +53,14 @@ struct GenerationInfo: Codable, Identifiable, Equatable {
     var favorite: Bool
     /// "fill" for area fills; nil/"expand" for canvas expansion (older entries).
     var kind: String? = nil
+    /// "flux" for the paid cloud engine; nil = offline engine.
+    var engine: String? = nil
 
     var isFill: Bool { kind == "fill" }
     var title: String { "\(width) × \(height)" }
-    var subtitle: String { "\(isFill ? "Заповнення" : "Розширення") · \(smart ? "Розумний" : "Класичний") · \(style.name)" }
+    var isFlux: Bool { engine == "flux" }
+    var engineName: String { isFlux ? "FLUX" : (smart ? "Розумний" : "Класичний") }
+    var subtitle: String { "\(isFill ? "Заповнення" : "Розширення") · \(engineName)\(isFlux ? "" : " · " + style.name)" }
 }
 
 /// A generation shown in the strip.

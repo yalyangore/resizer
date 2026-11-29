@@ -99,3 +99,38 @@ final class InpaintTests: XCTestCase {
         XCTAssertThrowsError(try Outpainter.inpaint(image: img, hole: [Bool](repeating: true, count: 100)))
     }
 }
+
+final class CompositeTests: XCTestCase {
+    func testResampleMaskBothWays() {
+        var m = [Bool](repeating: false, count: 100)
+        m[55] = true // (5,5) in 10x10
+        let small = MaskOps.resample(m, w: 10, h: 10, toW: 3, toH: 3)
+        XCTAssertEqual(small.filter { $0 }.count, 1)
+        XCTAssertTrue(small[1 * 3 + 1])
+        let big = MaskOps.resample(m, w: 10, h: 10, toW: 20, toH: 20)
+        XCTAssertEqual(big.filter { $0 }.count, 4)
+        XCTAssertTrue(big[10 * 20 + 10])
+    }
+
+    func testCompositeKeepsKnownAndRemovesToneShift() {
+        // Base: grey 100 everywhere it is known; the fill came back 30 brighter.
+        let w = 64, h = 32
+        var hole = [Bool](repeating: false, count: w * h)
+        for y in 0..<h { for x in 40..<w { hole[y * w + x] = true } }
+        var base = RGBImage(width: w, height: h, fill: (100, 100, 100))
+        for y in 0..<h { for x in 40..<w { base.setPixel(x: x, y: y, (0, 0, 0)) } }
+        let fill = RGBImage(width: 32, height: 16, fill: (130, 130, 130)) // smaller: gets resized
+        let out = MaskOps.composite(base: base, fill: fill, hole: hole)
+        XCTAssertEqual(out.pixel(x: 10, y: 10).0, 100)          // known: exact
+        XCTAssertEqual(out.pixel(x: 41, y: 16).0, 100, accuracy: 2) // seam: matched
+        XCTAssertEqual(out.pixel(x: 63, y: 16).0, 100, accuracy: 4) // offset spreads over the hole
+    }
+
+    func testCanvasPlacement() {
+        let src = RGBImage(width: 2, height: 2, fill: (9, 9, 9))
+        let (img, hole) = Outpainter.canvas(source: src, width: 4, height: 3, originX: 1, originY: 1)
+        XCTAssertEqual(hole.filter { !$0 }.count, 4)
+        XCTAssertEqual(img.pixel(x: 2, y: 2).0, 9)
+        XCTAssertTrue(hole[0])
+    }
+}

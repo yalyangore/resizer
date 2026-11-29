@@ -47,5 +47,9 @@ struct ResizerApp: App {
                     .disabled(model.selectedImage == nil)
             }
         }
+        Settings {
+            SettingsView()
+                .environmentObject(model)
+        }
     }
 }

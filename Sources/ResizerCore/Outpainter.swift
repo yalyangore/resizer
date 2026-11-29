@@ -161,6 +161,21 @@ public enum Outpainter {
         return RGBImage(width: width, height: height, pixels: out)
     }
 
+    /// The canvas `outpaint` works on: `source` placed at the origin on a black
+    /// `W` x `H` canvas, and the mask of everything that has to be synthesised.
+    public static func canvas(source: RGBImage, width W: Int, height H: Int,
+                              originX: Int, originY: Int) -> (image: RGBImage, hole: [Bool]) {
+        var img = RGBImage(width: W, height: H)
+        var hole = [Bool](repeating: true, count: W * H)
+        for y in max(0, originY)..<min(H, originY + source.height) {
+            for x in max(0, originX)..<min(W, originX + source.width) {
+                img.setPixel(x: x, y: y, source.pixel(x: x - originX, y: y - originY))
+                hole[y * W + x] = false
+            }
+        }
+        return (img, hole)
+    }
+
     // MARK: - Filling an arbitrary area
 
     /// Fills the pixels where `hole` is true (any shape: black borders, objects

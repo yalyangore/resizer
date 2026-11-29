@@ -107,6 +107,32 @@ private struct Sidebar: View {
                     }
                     }
 
+                    section("Генерація") {
+                        Picker("", selection: $model.engine) {
+                            ForEach(Engine.allCases) { Text($0.name).tag($0) }
+                        }
+                        .labelsHidden()
+                        if model.engine == .flux {
+                            TextField("Що має з'явитися (необов'язково)", text: $model.prompt, axis: .vertical)
+                                .lineLimit(1...3)
+                                .textFieldStyle(.roundedBorder)
+                                .help("Опис англійською працює найкраще, напр. «golden coins and red lanterns». Порожнє поле: FLUX сам продовжить сцену.")
+                            let cost = Double(model.variantCount) * FluxClient.approxPricePerImage
+                            Text("≈ $\(String(format: "%.2f", cost)) за \(model.variantCount) зобр. Запити йдуть на api.bfl.ai, оплата з вашого рахунку BFL.")
+                                .font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if !model.fluxReady {
+                                Button {
+                                    NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+                                    NSApp.activate(ignoringOtherApps: true)
+                                } label: {
+                                    Label("Додати ключ FLUX API…", systemImage: "key")
+                                }
+                            }
+                        }
+                    }
+
+                    if model.engine == .offline {
                     section("Якість") {
                         Toggle("Розумний режим (нейромережа)", isOn: $model.useSmartMode)
                             .disabled(!model.smartModeAvailable)
@@ -116,6 +142,7 @@ private struct Sidebar: View {
                                 .font(.caption).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
+                    }
                     }
 
                     section("Варіанти") {
@@ -443,7 +470,7 @@ private struct GenerationTile: View {
                 .buttonStyle(.plain)
                 .help("Найкращий")
             }
-            Text(generation.info.style.name + (generation.info.smart ? "" : " · клас."))
+            Text(generation.info.isFlux ? "FLUX" : generation.info.style.name + (generation.info.smart ? "" : " · клас."))
                 .font(.caption2)
                 .foregroundStyle(selected ? .primary : .secondary)
                 .lineLimit(1)
@@ -522,5 +549,58 @@ struct UpdatePanel: View {
                 .font(.caption2).foregroundStyle(.tertiary)
         }
         .controlSize(.regular)
+    }
+}
+
+// MARK: - Settings
+
+struct SettingsView: View {
+    @EnvironmentObject var model: AppModel
+    @State private var key = ""
+    @State private var saved = false
+
+    var body: some View {
+        Form {
+            Section {
+                SecureField("Ключ API", text: $key)
+                    .onSubmit(save)
+                HStack {
+                    Button("Зберегти", action: save)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(key.trimmingCharacters(in: .whitespaces).isEmpty)
+                    if model.fluxReady {
+                        Button("Видалити ключ", role: .destructive) {
+                            model.setFluxKey("")
+                            key = ""
+                            saved = false
+                        }
+                    }
+                    Spacer()
+                    Link("Отримати ключ", destination: FluxClient.keysPage)
+                }
+                if model.fluxReady {
+                    Label(saved ? "Ключ збережено в Keychain" : "Ключ задано (зберігається в Keychain)",
+                          systemImage: "checkmark.seal.fill")
+                        .foregroundStyle(.green)
+                }
+            } header: {
+                Text("FLUX Fill (Black Forest Labs)")
+            } footer: {
+                Text("Платна генерація: ≈ $\(String(format: "%.2f", FluxClient.approxPricePerImage)) за зображення, списується з вашого рахунку на bfl.ai. Зображення й маска надсилаються на api.bfl.ai лише коли обрано «FLUX Fill» і натиснуто «Домалювати». Сервіс працює з копією до \(FluxClient.maxSide) px, а Resizer вставляє результат у ваш оригінал у повній роздільності.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 480)
+        .padding(.vertical, 8)
+    }
+
+    private func save() {
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty else { return }
+        model.setFluxKey(k)
+        key = ""
+        saved = true
     }
 }
