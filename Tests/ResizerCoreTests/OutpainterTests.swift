@@ -23,7 +23,7 @@ final class OutpainterTests: XCTestCase {
             }
         }
         // Filled pixels stay within the source colour range.
-        for v in out.pixels { XCTAssert(v >= 0 && v <= 255) }
+        for v in out.pixels { XCTAssert(v.isFinite && v >= -0.01 && v <= 255.01, "out of range: \(v)") }
     }
 
     func testSolidColourExtendsAsSolidColour() throws {

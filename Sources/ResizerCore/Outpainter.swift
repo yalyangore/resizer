@@ -208,12 +208,15 @@ public enum Outpainter {
                 for t in sets.targets {
                     let ti = Int(t)
                     let ty = ti / w, tx = ti % w
-                    let py = min(ty / 2, prevH - 1), px = min(tx / 2, prevW - 1)
-                    let p = Int(prev[py * prevW + px])
+                    // Parents near the border are not patch centres; use the nearest
+                    // one and keep the relative offset so the field stays coherent.
+                    let py = min(max(ty / 2, R), prevH - 1 - R)
+                    let px = min(max(tx / 2, R), prevW - 1 - R)
+                    let p = (py >= 0 && px >= 0) ? Int(prev[py * prevW + px]) : -1
                     var chosen: Int32 = -1
                     if p >= 0 {
-                        let sy = (p / prevW) * 2 + ty % 2
-                        let sx = (p % prevW) * 2 + tx % 2
+                        let sy = (p / prevW) * 2 + (ty - 2 * py)
+                        let sx = (p % prevW) * 2 + (tx - 2 * px)
                         if sy >= R && sy < h - R && sx >= R && sx < w - R && sets.valid[sy * w + sx] {
                             chosen = Int32(sy * w + sx)
                         }
@@ -221,8 +224,22 @@ public enum Outpainter {
                     nnf[ti] = chosen >= 0 ? chosen : randomSource()
                 }
             } else {
+                // Coarsest level: start every target from the nearest fully known
+                // patch (clamped into the known area), i.e. a coherent "continue the
+                // edge" guess that keeps structures in phase; EM refines it.
                 diffuseFill(&lv.img, hole: lv.hole, w: w, h: h)
-                for t in sets.targets { nnf[Int(t)] = randomSource() }
+                var vy0 = Int.max, vy1 = Int.min, vx0 = Int.max, vx1 = Int.min
+                for v in sets.validList {
+                    let vi = Int(v)
+                    vy0 = min(vy0, vi / w); vy1 = max(vy1, vi / w)
+                    vx0 = min(vx0, vi % w); vx1 = max(vx1, vi % w)
+                }
+                for t in sets.targets {
+                    let ti = Int(t)
+                    let sy = min(max(ti / w, vy0), vy1)
+                    let sx = min(max(ti % w, vx0), vx1)
+                    nnf[ti] = sets.valid[sy * w + sx] ? Int32(sy * w + sx) : randomSource()
+                }
             }
             vote(img: &lv.img, hole: lv.hole, w: w, h: h, R: R, targets: sets.targets,
                  nnf: nnf, dist: dist, percentile: nil)
