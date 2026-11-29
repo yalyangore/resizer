@@ -76,7 +76,7 @@ enum FluxClient {
     /// - `original`: where the source sits on the canvas (expand mode); nil for an
     ///   arbitrary mask (fill mode).
     static func generate(model: FluxModel, canvas: RGBImage, hole: [Bool], original: CGRect?,
-                         prompt: String, seed: UInt64, apiKey: String?,
+                         prompt: String, seed: UInt64, apiKey: String?, erase: Bool = false, fast: Bool = false,
                          isCancelled: @escaping () -> Bool,
                          status: @escaping (String) -> Void) async throws -> RGBImage {
         guard let key = apiKey, !key.isEmpty else {
@@ -92,6 +92,23 @@ enum FluxClient {
 
         let endpoint: URL
         var body: [String: Any]
+        if erase {
+            // FLUX Erase: remove what is under the mask and rebuild the background.
+            let small = canvas.resized(width: tw, height: th)
+            let smallHole = MaskOps.resample(hole, w: W, h: H, toW: tw, toH: th)
+            guard let img = small.makeCGImage().flatMap(encodeJPEG), let mask = maskPNG(smallHole, w: tw, h: th) else {
+                throw Failure(message: "Не вдалося підготувати зображення для FLUX.")
+            }
+            endpoint = URL(string: "https://api.bfl.ai/v1/flux-tools/erase-v1")!
+            body = [
+                "input_image": img.base64EncodedString(),
+                "mask": mask.base64EncodedString(),
+                "seed": Int(seed % 2_147_483_647),
+                "output_format": "png",
+            ]
+            let result = try await run(endpoint: endpoint, body: body, key: key, isCancelled: isCancelled, status: status)
+            return MaskOps.composite(base: canvas, fill: result, hole: hole)
+        }
         switch model {
         case .outpainting:
             guard let rect = original else {
@@ -101,12 +118,12 @@ enum FluxClient {
             let src = Outpainter.crop(canvas, x: Int(rect.minX), y: Int(rect.minY),
                                       width: Int(rect.width), height: Int(rect.height))
                 .resized(width: ow, height: oh)
-            guard let png = src.makeCGImage().flatMap(encodePNG) else {
+            guard let jpg = src.makeCGImage().flatMap(encodeJPEG) else {
                 throw Failure(message: "Не вдалося підготувати зображення для FLUX.")
             }
             endpoint = URL(string: "https://api.bfl.ai/v1/flux-tools/outpainting-v1")!
             body = [
-                "input_image": png.base64EncodedString(),
+                "input_image": jpg.base64EncodedString(),
                 "width": tw,
                 "height": th,
                 "reference_offset_x": min(tw - ow, max(0, Int((rect.minX * sx).rounded()))),
@@ -114,6 +131,7 @@ enum FluxClient {
                 "prompt": fullPrompt(prompt),
                 "output_format": "png",
             ]
+            if fast { body["mode"] = "fast" }
         case .flux2:
             // FLUX.2 edits by instruction: paint the area to generate in a marker colour.
             var marked = canvas.resized(width: tw, height: th)
@@ -121,6 +139,7 @@ enum FluxClient {
             for i in 0..<(tw * th) where smallHole[i] {
                 marked.pixels[3 * i] = 255; marked.pixels[3 * i + 1] = 0; marked.pixels[3 * i + 2] = 255
             }
+            // PNG keeps the magenta marker exact.
             guard let png = marked.makeCGImage().flatMap(encodePNG) else {
                 throw Failure(message: "Не вдалося підготувати зображення для FLUX.")
             }
@@ -174,7 +193,9 @@ enum FluxClient {
         while sampleURL == nil {
             if isCancelled() { throw OutpaintCancelled() }
             if Date() > deadline { throw Failure(message: "FLUX не відповів за 5 хвилин.") }
-            try await Task.sleep(nanoseconds: 1_000_000_000)
+            // Poll often at first, then back off a little.
+            let elapsed = 300 - deadline.timeIntervalSinceNow
+            try await Task.sleep(nanoseconds: elapsed < 20 ? 400_000_000 : 1_000_000_000)
             var poll = URLRequest(url: pollURL)
             poll.setValue(key, forHTTPHeaderField: "x-key")
             poll.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -246,6 +267,26 @@ enum FluxClient {
         case 429: throw Failure(message: "Забагато одночасних запитів до FLUX. Зачекайте трохи.")
         default: throw Failure(message: "FLUX відповів помилкою \(http.statusCode).")
         }
+    }
+
+    /// High-quality JPEG: uploads several times smaller than PNG.
+    static func encodeJPEG(_ image: CGImage) -> Data? {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
+        return CGImageDestinationFinalize(dest) ? data as Data : nil
+    }
+
+    /// White = area to process.
+    static func maskPNG(_ mask: [Bool], w: Int, h: Int) -> Data? {
+        let bytes = mask.map { $0 ? UInt8(255) : 0 }
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData),
+              let cg = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: w,
+                               space: CGColorSpaceCreateDeviceGray(),
+                               bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                               provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        else { return nil }
+        return encodePNG(cg)
     }
 
     static func encodePNG(_ image: CGImage) -> Data? {

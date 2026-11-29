@@ -53,21 +53,44 @@ struct GenerationInfo: Codable, Identifiable, Equatable {
     var favorite: Bool
     /// "fill" for area fills; nil/"expand" for canvas expansion (older entries).
     var kind: String? = nil
-    /// "flux" for the paid cloud engine; nil = offline engine.
+    /// "flux…" for the paid cloud engine, "esrgan" for upscales; nil = offline engine.
     var engine: String? = nil
+    /// Where the original sits on this generation's canvas (for before/after and PSD).
+    var originX: Int? = nil
+    var originY: Int? = nil
+    var originW: Int? = nil
+    var originH: Int? = nil
 
-    var isFill: Bool { kind == "fill" }
+    var originRect: CGRect? {
+        guard let x = originX, let y = originY, let w = originW, let h = originH else { return nil }
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    var isFill: Bool { kind == "fill" || kind == "erase" }
     var title: String { "\(width) × \(height)" }
     var isFlux: Bool { engine?.hasPrefix("flux") == true }
+    var isUpscale: Bool { kind == "upscale" }
     var engineName: String {
         switch engine {
+        case "flux-erase": return "FLUX Erase"
+        case "esrgan": return "Real-ESRGAN"
         case "flux-outpainting": return "FLUX Outpainting"
         case "flux2": return "FLUX.2"
         case "flux": return "FLUX.1 Fill"
         default: return smart ? "Розумний" : "Класичний"
         }
     }
-    var subtitle: String { "\(isFill ? "Заповнення" : "Розширення") · \(engineName)\(isFlux ? "" : " · " + style.name)" }
+    var kindName: String {
+        switch kind {
+        case "fill": return "Заповнення"
+        case "erase": return "Прибирання"
+        case "upscale": return "Збільшення"
+        default: return "Розширення"
+        }
+    }
+    var subtitle: String {
+        "\(kindName) · \(engineName)\(isFlux || isUpscale ? "" : " · " + style.name)"
+    }
 }
 
 /// A generation shown in the strip.
@@ -121,6 +144,32 @@ enum HistoryStore {
         try ImageFiles.save(image, to: imageURL(key: key, id: id))
     }
 
+    static func maskURL(key: String, id: UUID) -> URL {
+        folder(key).appendingPathComponent("\(id.uuidString)-mask.png")
+    }
+
+    /// The generated area (white) of a generation, for the PSD export.
+    static func saveMask(_ hole: [Bool], width: Int, height: Int, key: String, id: UUID) {
+        guard let data = FluxClient.maskPNG(hole, w: width, h: height) else { return }
+        try? FileManager.default.createDirectory(at: folder(key), withIntermediateDirectories: true)
+        try? data.write(to: maskURL(key: key, id: id))
+    }
+
+    static func loadMask(key: String, id: UUID, width: Int, height: Int) -> [Bool]? {
+        guard let src = CGImageSourceCreateWithURL(maskURL(key: key, id: id) as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil),
+              cg.width == width, cg.height == height else { return nil }
+        var px = [UInt8](repeating: 0, count: width * height)
+        let ok: Bool = px.withUnsafeMutableBytes { buf in
+            guard let ctx = CGContext(data: buf.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return ok ? px.map { $0 > 127 } : nil
+    }
+
     static func loadImage(key: String, id: UUID) -> CGImage? {
         let url = imageURL(key: key, id: id)
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
@@ -139,6 +188,7 @@ enum HistoryStore {
 
     static func delete(key: String, id: UUID) {
         try? FileManager.default.removeItem(at: imageURL(key: key, id: id))
+        try? FileManager.default.removeItem(at: maskURL(key: key, id: id))
     }
 
     static func clear(key: String) {

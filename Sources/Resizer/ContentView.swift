@@ -152,6 +152,13 @@ private struct Sidebar: View {
                                     .foregroundStyle(.orange)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
+                            if model.mode == .fill && model.fillIntent == .remove {
+                                Text("Для прибирання об'єктів використовується FLUX Erase.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            } else if model.effectiveFluxModel == .outpainting {
+                                Toggle("Швидкий режим", isOn: $model.fluxFast)
+                                    .help("FLUX Outpainting у режимі «fast»: швидше, але може бути трохи менше деталей.")
+                            }
                             let cost = Double(model.variantCount) * FluxClient.approxPricePerImage
                             Text("≈ $\(String(format: "%.2f", cost)) за \(model.variantCount) зобр. Запити йдуть на api.bfl.ai, оплата з вашого рахунку BFL.")
                                 .font(.caption).foregroundStyle(.secondary)
@@ -212,6 +219,26 @@ private struct Sidebar: View {
                                     .frame(maxWidth: .infinity)
                             }
                             .controlSize(.large)
+                            Button {
+                                model.exportPSDPanel()
+                            } label: {
+                                Label("Зберегти PSD з шарами…", systemImage: "square.3.layers.3d")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .disabled(model.isProcessing)
+                            .help("Photoshop: шари «Згенеровано», «Оригінал» і прихована «Маска»")
+                        }
+                        if Upscaler.shared.isAvailable && model.source != nil {
+                            HStack(spacing: 6) {
+                                Text(model.selectedImage == nil ? "Збільшити оригінал:" : "Збільшити вибраний:")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Spacer()
+                                Button("×2") { model.upscale(factor: 2) }
+                                Button("×4") { model.upscale(factor: 4) }
+                            }
+                            .controlSize(.small)
+                            .disabled(!model.canUpscale)
+                            .help("Real-ESRGAN (офлайн): збільшує роздільність з відновленням деталей. Результат з'явиться в стрічці генерацій.")
                         }
                     }
                 } else {
@@ -279,41 +306,51 @@ private struct AnchorPicker: View {
 
 private struct PreviewArea: View {
     @EnvironmentObject var model: AppModel
+    /// Zoom relative to "fit to window".
+    @State private var zoom: CGFloat = 1
+    @State private var pinchBase: CGFloat = 1
+    @State private var compare = false
+    @State private var split: CGFloat = 0.5
+
+    /// Pixel size of what is shown.
+    private var contentSize: CGSize {
+        if let img = model.selectedImage { return CGSize(width: img.width, height: img.height) }
+        if model.mode == .fill, let s = model.source { return CGSize(width: s.width, height: s.height) }
+        return CGSize(width: max(model.targetWidth, 1), height: max(model.targetHeight, 1))
+    }
 
     var body: some View {
         GeometryReader { geo in
-            let shown = model.selectedImage
-            let W = CGFloat(max(shown?.width ?? model.targetWidth, 1))
-            let H = CGFloat(max(shown?.height ?? model.targetHeight, 1))
-            let scale = min((geo.size.width - 48) / W, (geo.size.height - 48) / H)
-            let size = CGSize(width: max(W * scale, 1), height: max(H * scale, 1))
+            let cs = contentSize
+            let fit = max(0.01, min((geo.size.width - 48) / cs.width, (geo.size.height - 48) / cs.height))
+            let scale = fit * zoom
+            let size = CGSize(width: max(cs.width * scale, 1), height: max(cs.height * scale, 1))
 
             ZStack {
                 if let source = model.source {
-                    if let result = shown {
-                        Image(decorative: result, scale: 1)
-                            .resizable()
-                            .interpolation(.high)
+                    ScrollView([.horizontal, .vertical]) {
+                        content(source: source, scale: scale, size: size)
                             .frame(width: size.width, height: size.height)
                             .shadow(radius: 6)
-                    } else if model.mode == .fill {
-                        let fitScale = min((geo.size.width - 48) / CGFloat(source.width),
-                                           (geo.size.height - 48) / CGFloat(source.height))
-                        MaskCanvas(mask: model.mask, source: source, scale: max(fitScale, 0.01))
-                            .shadow(radius: 6)
-                    } else {
-                        let r = model.placement
-                        ZStack(alignment: .topLeading) {
-                            Checkerboard()
-                            Image(decorative: source, scale: 1)
-                                .resizable()
-                                .interpolation(.high)
-                                .frame(width: r.width * scale, height: r.height * scale)
-                                .offset(x: r.minX * scale, y: r.minY * scale)
+                            .padding(24)
+                            .frame(minWidth: geo.size.width, minHeight: geo.size.height)
+                    }
+                    .simultaneousGesture(
+                        MagnificationGesture()
+                            .onChanged { v in zoom = min(16, max(0.25, pinchBase * v)) }
+                            .onEnded { _ in pinchBase = zoom }
+                    )
+                    .overlay(alignment: .bottomTrailing) {
+                        zoomControls(fit: fit).padding(12)
+                    }
+                    .overlay(alignment: .topLeading) {
+                        if model.selectedImage != nil {
+                            Toggle(isOn: $compare) { Label("До / після", systemImage: "rectangle.split.2x1") }
+                                .toggleStyle(.button)
+                                .controlSize(.small)
+                                .padding(12)
+                                .help("Порівняти з оригіналом: тягніть розділювач")
                         }
-                        .frame(width: size.width, height: size.height, alignment: .topLeading)
-                        .clipped()
-                        .shadow(radius: 6)
                     }
                 } else {
                     VStack(spacing: 12) {
@@ -327,6 +364,104 @@ private struct PreviewArea: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
+        .onChange(of: model.selectedID) { _ in if model.selectedID == nil { compare = false } }
+        .onChange(of: model.sourceName) { _ in zoom = 1; pinchBase = 1; compare = false }
+    }
+
+    @ViewBuilder
+    private func content(source: CGImage, scale: CGFloat, size: CGSize) -> some View {
+        if let result = model.selectedImage {
+            ZStack(alignment: .topLeading) {
+                Image(decorative: result, scale: 1)
+                    .resizable()
+                    .interpolation(scale > 2 ? .none : .high)
+                    .frame(width: size.width, height: size.height)
+                if compare {
+                    beforeView(source: source, scale: scale, size: size)
+                        .mask(alignment: .leading) {
+                            Rectangle().frame(width: size.width * split)
+                        }
+                    divider(size: size)
+                }
+            }
+        } else if model.mode == .fill {
+            MaskCanvas(mask: model.mask, source: source, scale: scale)
+        } else {
+            let r = model.placement
+            ZStack(alignment: .topLeading) {
+                Checkerboard()
+                Image(decorative: source, scale: 1)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: r.width * scale, height: r.height * scale)
+                    .offset(x: r.minX * scale, y: r.minY * scale)
+            }
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            .clipped()
+        }
+    }
+
+    /// The original as it sat on this generation's canvas.
+    private func beforeView(source: CGImage, scale: CGFloat, size: CGSize) -> some View {
+        let r = model.selectedInfo?.originRect ?? CGRect(origin: .zero, size: contentSize)
+        return ZStack(alignment: .topLeading) {
+            Checkerboard()
+            Image(decorative: source, scale: 1)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: r.width * scale, height: r.height * scale)
+                .offset(x: r.minX * scale, y: r.minY * scale)
+        }
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
+        .clipped()
+    }
+
+    private func divider(size: CGSize) -> some View {
+        ZStack {
+            Rectangle().fill(Color.white).frame(width: 2).shadow(radius: 2)
+            Circle().fill(Color.white).frame(width: 28, height: 28).shadow(radius: 3)
+                .overlay(Image(systemName: "arrow.left.and.right").font(.system(size: 12, weight: .bold)).foregroundStyle(.black))
+            VStack {
+                HStack {
+                    Text("До").font(.caption.bold()).padding(4).background(.black.opacity(0.5)).foregroundStyle(.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 4)).offset(x: -24)
+                    Text("Після").font(.caption.bold()).padding(4).background(.black.opacity(0.5)).foregroundStyle(.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 4)).offset(x: 30)
+                }
+                .padding(.top, 8)
+                Spacer()
+            }
+        }
+        .frame(width: 60, height: size.height)
+        .contentShape(Rectangle())
+        .offset(x: size.width * split - 30)
+        .gesture(DragGesture(minimumDistance: 0).onChanged { g in
+            // Location is relative to the handle; convert to the image.
+            let x = size.width * split - 30 + g.location.x
+            split = min(1, max(0, x / size.width))
+        })
+    }
+
+    private func zoomControls(fit: CGFloat) -> some View {
+        HStack(spacing: 2) {
+            Button { setZoom(zoom / 1.5) } label: { Image(systemName: "minus.magnifyingglass") }
+                .help("Зменшити")
+            Button { setZoom(1) } label: { Text("Вмістити").font(.caption) }
+                .help("Вмістити у вікно")
+            Button { setZoom(1 / fit) } label: { Text("\(Int((fit * zoom * 100).rounded()))%").font(.caption).monospacedDigit() }
+                .help("Реальний розмір (100%)")
+            Button { setZoom(zoom * 1.5) } label: { Image(systemName: "plus.magnifyingglass") }
+                .help("Збільшити")
+        }
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(.regularMaterial, in: Capsule())
+    }
+
+    private func setZoom(_ z: CGFloat) {
+        zoom = min(16, max(0.25, z))
+        pinchBase = zoom
     }
 }
 
@@ -339,7 +474,15 @@ private struct FillTools: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Область для заповнення").font(.headline)
-            Text("Позначте червоним, що домалювати: пензлем, прямокутником або автоматично.")
+            Picker("", selection: $model.fillIntent) {
+                ForEach(FillIntent.allCases) { Text($0.name).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .help("«Прибрати об'єкт»: зафарбуйте зайве — його буде прибрано разом із фоном під ним відновлено.")
+            Text(model.fillIntent == .remove
+                 ? "Зафарбуйте червоним те, що треба прибрати (людину, напис, логотип…)."
+                 : "Позначте червоним, що домалювати: пензлем, прямокутником або автоматично.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Picker("Інструмент", selection: $mask.tool) {
@@ -511,7 +654,7 @@ private struct GenerationTile: View {
                 .buttonStyle(.plain)
                 .help("Найкращий")
             }
-            Text(generation.info.isFlux ? generation.info.engineName : generation.info.style.name + (generation.info.smart ? "" : " · клас."))
+            Text(generation.info.isFlux || generation.info.isUpscale ? generation.info.engineName : generation.info.style.name + (generation.info.smart ? "" : " · клас."))
                 .font(.caption2)
                 .foregroundStyle(selected ? .primary : .secondary)
                 .lineLimit(1)

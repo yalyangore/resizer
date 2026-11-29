@@ -62,8 +62,47 @@ final class LaMaGuide: @unchecked Sendable {
         return box.value
     }
 
-    /// Returns a guide image of the same size as `canvas`.
+    /// Region worth running the network on: the hole's bounding box grown by
+    /// its own size (for context), made square-ish; nil if that is most of the image.
+    static func cropRect(hole: [Bool], width W: Int, height H: Int) -> CGRect? {
+        var x0 = W, y0 = H, x1 = -1, y1 = -1
+        for y in 0..<H {
+            for x in 0..<W where hole[y * W + x] {
+                if x < x0 { x0 = x }; if x > x1 { x1 = x }
+                if y < y0 { y0 = y }; if y > y1 { y1 = y }
+            }
+        }
+        guard x1 >= x0, y1 >= y0 else { return nil }
+        let bw = x1 - x0 + 1, bh = y1 - y0 + 1
+        let side = max(64, max(bw, bh) * 2)
+        let cx = (x0 + x1) / 2, cy = (y0 + y1) / 2
+        let cw = min(W, max(side, bw + 32)), ch = min(H, max(side, bh + 32))
+        let left = min(max(0, cx - cw / 2), W - cw), top = min(max(0, cy - ch / 2), H - ch)
+        guard Double(cw * ch) < 0.6 * Double(W * H) else { return nil }
+        return CGRect(x: left, y: top, width: cw, height: ch)
+    }
+
+    /// Returns a guide image of the same size as `canvas`. Small holes are
+    /// processed on a crop around them, so the network sees them in more detail.
     func makeGuide(canvas: RGBImage, hole: [Bool]) throws -> RGBImage {
+        guard let crop = Self.cropRect(hole: hole, width: canvas.width, height: canvas.height) else {
+            return try makeFullGuide(canvas: canvas, hole: hole)
+        }
+        let cx = Int(crop.minX), cy = Int(crop.minY), cw = Int(crop.width), ch = Int(crop.height)
+        let sub = Outpainter.crop(canvas, x: cx, y: cy, width: cw, height: ch)
+        var subHole = [Bool](repeating: false, count: cw * ch)
+        for y in 0..<ch { for x in 0..<cw { subHole[y * cw + x] = hole[(cy + y) * canvas.width + cx + x] } }
+        let g = try makeFullGuide(canvas: sub, hole: subHole)
+        var out = canvas
+        for y in 0..<ch {
+            for x in 0..<cw {
+                out.setPixel(x: cx + x, y: cy + y, g.pixel(x: x, y: y))
+            }
+        }
+        return out
+    }
+
+    private func makeFullGuide(canvas: RGBImage, hole: [Bool]) throws -> RGBImage {
         let model = try loadedModel()
         let S = size
         let W = canvas.width, H = canvas.height
