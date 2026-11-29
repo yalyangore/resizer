@@ -59,6 +59,7 @@ enum EditMode: String, CaseIterable, Identifiable {
     case expand, fill
     var id: String { rawValue }
     var name: String { self == .expand ? "Розширити полотно" : "Заповнити область" }
+    var shortName: String { self == .expand ? "Розширити" : "Заповнити" }
 }
 
 @MainActor

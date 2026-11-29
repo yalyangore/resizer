@@ -9,7 +9,7 @@ struct ContentView: View {
     var body: some View {
         HStack(spacing: 0) {
             Sidebar()
-                .frame(width: 280)
+                .frame(width: Sidebar.width)
                 .background(.regularMaterial)
             Divider()
             VStack(spacing: 0) {
@@ -49,6 +49,7 @@ struct ContentView: View {
 // MARK: - Sidebar
 
 private struct Sidebar: View {
+    static let width: CGFloat = 300
     @EnvironmentObject var model: AppModel
 
     var body: some View {
@@ -70,7 +71,7 @@ private struct Sidebar: View {
                     }
 
                     Picker("", selection: $model.mode) {
-                        ForEach(EditMode.allCases) { Text($0.name).tag($0) }
+                        ForEach(EditMode.allCases) { Text($0.shortName).tag($0) }
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
@@ -86,15 +87,23 @@ private struct Sidebar: View {
                         }
                         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
                             ForEach(AspectPreset.all) { preset in
-                                Button(preset.name) { model.applyPreset(preset) }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
+                                Button { model.applyPreset(preset) } label: {
+                                    Text(preset.name).frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
                         }
-                        HStack(spacing: 6) {
-                            Button("Ширше ×1.5") { model.scaleCanvas(width: 1.5, height: 1) }
-                            Button("Вище ×1.5") { model.scaleCanvas(width: 1, height: 1.5) }
-                            Button("Скинути") { model.resetCanvas() }
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
+                            Button { model.scaleCanvas(width: 1.5, height: 1) } label: {
+                                Text("Ширше ×1.5").lineLimit(1).frame(maxWidth: .infinity)
+                            }
+                            Button { model.scaleCanvas(width: 1, height: 1.5) } label: {
+                                Text("Вище ×1.5").lineLimit(1).frame(maxWidth: .infinity)
+                            }
+                            Button { model.resetCanvas() } label: {
+                                Text("Скинути").lineLimit(1).frame(maxWidth: .infinity)
+                            }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -186,6 +195,7 @@ private struct Sidebar: View {
                 }
             }
             .padding(16)
+            .frame(width: Sidebar.width, alignment: .leading)
         }
         .safeAreaInset(edge: .bottom) {
             UpdatePanel()
@@ -307,11 +317,12 @@ private struct FillTools: View {
                 .fixedSize(horizontal: false, vertical: true)
             Picker("Інструмент", selection: $mask.tool) {
                 ForEach(MaskTool.allCases) { t in
-                    Label(t.name, systemImage: t.icon).tag(t)
+                    Image(systemName: t.icon).help(t.name).tag(t)
                 }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            Text(mask.tool.name).font(.caption).foregroundStyle(.secondary)
             if mask.tool != .rectangle {
                 HStack {
                     Text("Розмір").font(.caption)
@@ -323,16 +334,26 @@ private struct FillTools: View {
                 if let source = model.source { mask.selectBorderBackground(of: source) }
             } label: {
                 Label("Виділити чорні/прозорі поля", systemImage: "wand.and.rays")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .frame(maxWidth: .infinity)
             }
             .help("Чорні або прозорі ділянки, що торкаються краю кадру (як поля навколо картинки). Темні місця всередині зображення не чіпаються.")
-            HStack(spacing: 6) {
-                Button { mask.undo() } label: { Label("Назад", systemImage: "arrow.uturn.backward") }
-                    .disabled(!mask.canUndo)
-                    .keyboardShortcut("z", modifiers: .command)
-                Button { mask.invert() } label: { Label("Інвертувати", systemImage: "circle.lefthalf.filled") }
-                Button(role: .destructive) { mask.clear() } label: { Label("Очистити", systemImage: "xmark") }
-                    .disabled(mask.isEmpty)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
+                Button { mask.undo() } label: {
+                    Label("Назад", systemImage: "arrow.uturn.backward").lineLimit(1).frame(maxWidth: .infinity)
+                }
+                .disabled(!mask.canUndo)
+                .keyboardShortcut("z", modifiers: .command)
+                .help("Скасувати останню дію (⌘Z)")
+                Button { mask.invert() } label: {
+                    Label("Інверсія", systemImage: "circle.lefthalf.filled").lineLimit(1).frame(maxWidth: .infinity)
+                }
+                .help("Інвертувати маску")
+                Button(role: .destructive) { mask.clear() } label: {
+                    Label("Очистити", systemImage: "xmark").lineLimit(1).frame(maxWidth: .infinity)
+                }
+                .disabled(mask.isEmpty)
             }
             .controlSize(.small)
             .labelStyle(.titleAndIcon)
