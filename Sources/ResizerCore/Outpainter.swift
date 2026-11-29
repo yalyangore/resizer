@@ -1,7 +1,9 @@
 import Dispatch
 import Foundation
 
-public struct OutpaintCancelled: Error {}
+public struct OutpaintCancelled: Error {
+    public init() {}
+}
 
 /// Extends ("outpaints") an image onto a larger canvas by synthesising the
 /// missing regions from patches of the image itself.
