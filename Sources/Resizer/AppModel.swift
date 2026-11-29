@@ -542,7 +542,10 @@ final class AppModel: ObservableObject {
                                 image: canvas, hole: finalHole, options: options, guide: guideProvider,
                                 progress: report, isCancelled: { flag.isCancelled })
                         }
-                        await store(filled, job: job, index: i)
+                        // Same seam treatment as the FLUX results: tone steps along the
+                        // border are blended away (Poisson) inside the generated area.
+                        let blended = MaskOps.composite(base: canvas, fill: filled, hole: finalHole)
+                        await store(blended, job: job, index: i)
                     }
                 }
             } catch {
