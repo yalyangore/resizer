@@ -1,0 +1,55 @@
+name: Build DMG
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: swift --version
+
+      - name: Tests
+        run: swift test -c release -Xswiftc -enable-testing
+
+      - name: Version
+        id: version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=1.0.0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build app and DMG
+        run: scripts/build_dmg.sh "${{ steps.version.outputs.version }}"
+
+      - name: Smoke test (app launches)
+        run: |
+          build/Resizer.app/Contents/MacOS/Resizer &
+          PID=$!
+          sleep 5
+          kill -0 "$PID"
+          kill "$PID"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Resizer-${{ steps.version.outputs.version }}-dmg
+          path: build/*.dmg
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/*.dmg
