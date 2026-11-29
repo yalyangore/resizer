@@ -157,4 +157,52 @@ final class OutpainterTests: XCTestCase {
         let back = RGBImage(width: 7, height: 5, rgba: src.rgbaBytes())
         XCTAssertEqual(back, src)
     }
+
+    /// A guide decides which of the available textures fills the new area.
+    func testGuideSteersTheFill() throws {
+        // Known area: top half red, bottom half blue; extend to the right.
+        let w = 60, h = 80
+        var src = RGBImage(width: w, height: h)
+        for y in 0..<h {
+            for x in 0..<w { src.setPixel(x: x, y: y, y < h / 2 ? (220, 30, 30) : (30, 30, 220)) }
+        }
+        var guided = 0
+        for useGuide in [false, true] {
+            let blueGuide: Outpainter.GuideProvider = { canvas, hole in
+                // Guide: everything right of the original is blue.
+                var g = canvas
+                for i in 0..<(canvas.width * canvas.height) where hole[i] {
+                    g.pixels[3 * i] = 30; g.pixels[3 * i + 1] = 30; g.pixels[3 * i + 2] = 220
+                }
+                return g
+            }
+            let out = try Outpainter.outpaint(
+                source: src, canvasWidth: 140, canvasHeight: h, originX: 0, originY: 0,
+                guide: useGuide ? blueGuide : nil)
+            var blue = 0
+            for y in 0..<(h / 2) {
+                for x in 100..<140 where out.pixel(x: x, y: y).2 > 120 { blue += 1 }
+            }
+            if useGuide { guided = blue } else {
+                XCTAssertLessThan(blue, 40 * h / 2 / 4, "without a guide the top should stay red")
+            }
+        }
+        XCTAssertGreaterThan(guided, 40 * h / 2 / 2, "the guide should turn the top-right blue")
+    }
+
+    func testSingleThreadMatchesQualityAndIsDeterministic() throws {
+        let src = noiseImage(64, 48)
+        var opts = Outpainter.Options()
+        opts.threads = 1
+        let a = try Outpainter.outpaint(source: src, canvasWidth: 100, canvasHeight: 48, originX: 18, originY: 0, options: opts)
+        let b = try Outpainter.outpaint(source: src, canvasWidth: 100, canvasHeight: 48, originX: 18, originY: 0, options: opts)
+        XCTAssertEqual(a, b)
+    }
+
+    func testGuideProviderReturningNilFallsBack() throws {
+        let src = RGBImage(width: 40, height: 40, fill: (5, 6, 7))
+        let out = try Outpainter.outpaint(source: src, canvasWidth: 80, canvasHeight: 40, originX: 20, originY: 0,
+                                          guide: { _, _ in nil })
+        XCTAssertEqual(out.pixel(x: 0, y: 0).2, 7, accuracy: 0.5)
+    }
 }

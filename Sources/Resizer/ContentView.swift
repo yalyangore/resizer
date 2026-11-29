@@ -91,6 +91,17 @@ private struct Sidebar: View {
                             .help("Увімкнено: оригінал лишається свого розміру, а все довкола домальовується. Вимкнено: оригінал масштабується, щоб заповнити полотно по одній осі.")
                     }
 
+                    section("Якість") {
+                        Toggle("Розумний режим (нейромережа)", isOn: $model.useSmartMode)
+                            .disabled(!model.smartModeAvailable)
+                            .help("Нейромережа LaMa визначає, що має бути в новій області, а алгоритм патчів домальовує справжню текстуру у повній роздільності. Працює офлайн.")
+                        if !model.smartModeAvailable {
+                            Text("Модель LaMa не входить у цю збірку — доступний лише класичний режим.")
+                                .font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
                     section("") {
                         if model.isProcessing {
                             ProgressView(value: model.progress) {
@@ -126,6 +137,11 @@ private struct Sidebar: View {
                 }
             }
             .padding(16)
+        }
+        .safeAreaInset(edge: .bottom) {
+            UpdatePanel()
+                .padding(12)
+                .background(.bar)
         }
     }
 
@@ -239,5 +255,56 @@ private struct Checkerboard: View {
                 row += 1
             }
         }
+    }
+}
+
+// MARK: - Updates
+
+struct UpdatePanel: View {
+    @EnvironmentObject var updater: Updater
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            switch updater.state {
+            case .idle, .upToDate, .failed:
+                Button {
+                    updater.check()
+                } label: {
+                    Label("Перевірити оновлення", systemImage: "arrow.triangle.2.circlepath")
+                        .frame(maxWidth: .infinity)
+                }
+                if updater.state == .upToDate {
+                    Text("У вас остання версія (\(updater.currentVersion)).")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if let message = updater.failureMessage {
+                    Text(message).font(.caption).foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            case .checking:
+                ProgressView { Text("Перевіряю оновлення…").font(.caption) }
+                    .progressViewStyle(.linear)
+            case .available(let version, _):
+                Text("Доступна версія \(version) (у вас \(updater.currentVersion))")
+                    .font(.callout)
+                Button {
+                    updater.downloadAndInstall()
+                } label: {
+                    Label("Оновити й перезапустити", systemImage: "arrow.down.circle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+            case .downloading(let p):
+                ProgressView(value: p) { Text("Завантажую оновлення… \(Int(p * 100))%").font(.caption).monospacedDigit() }
+                Button("Скасувати") { updater.cancelDownload() }
+                    .controlSize(.small)
+            case .installing:
+                ProgressView { Text("Встановлюю й перезапускаю…").font(.caption) }
+                    .progressViewStyle(.linear)
+            }
+            Text("Версія \(updater.currentVersion)")
+                .font(.caption2).foregroundStyle(.tertiary)
+        }
+        .controlSize(.regular)
     }
 }

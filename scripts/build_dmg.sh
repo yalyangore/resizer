@@ -24,6 +24,16 @@ cp "$BIN_DIR/$APP_NAME" "$APP/Contents/MacOS/$APP_NAME"
 sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/$BUILD/" Resources/Info.plist > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
+if [[ -d Models/LaMa.mlmodelc ]]; then
+  echo "==> Bundling LaMa model"
+  cp -R Models/LaMa.mlmodelc "$APP/Contents/Resources/"
+elif [[ "${REQUIRE_MODEL:-0}" == "1" ]]; then
+  echo "error: Models/LaMa.mlmodelc is missing (run scripts/prepare_model.sh)" >&2
+  exit 1
+else
+  echo "warning: Models/LaMa.mlmodelc not found - building without the smart mode"
+fi
+
 echo "==> Building icon"
 ICONSET="$OUT/AppIcon.iconset"
 mkdir -p "$ICONSET"

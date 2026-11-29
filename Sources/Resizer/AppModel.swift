@@ -39,6 +39,9 @@ final class AppModel: ObservableObject {
     @Published var anchor: Anchor = .center { didSet { if anchor != oldValue { invalidate() } } }
     /// When false the original is scaled to touch the canvas edges on one axis.
     @Published var keepOriginalScale: Bool = true { didSet { if keepOriginalScale != oldValue { invalidate() } } }
+    /// Neural structure guide (LaMa) + patch texture; off = patches only.
+    @Published var useSmartMode: Bool = LaMaGuide.shared.isAvailable { didSet { if useSmartMode != oldValue { invalidate() } } }
+    var smartModeAvailable: Bool { LaMaGuide.shared.isAvailable }
     @Published private(set) var result: CGImage?
     @Published private(set) var isProcessing = false
     @Published private(set) var progress: Double = 0
@@ -144,6 +147,14 @@ final class AppModel: ObservableObject {
         errorMessage = nil
 
         let model = self
+        var guide: Outpainter.GuideProvider? = nil
+        if useSmartMode && smartModeAvailable {
+            guide = { canvas, hole in
+                // If the network fails for any reason, fall back to patches only.
+                try? LaMaGuide.shared.makeGuide(canvas: canvas, hole: hole)
+            }
+        }
+        let guideProvider = guide
         Task.detached(priority: .userInitiated) {
             let outcome: Result<CGImage?, Error>
             do {
@@ -155,6 +166,7 @@ final class AppModel: ObservableObject {
                 let filled = try Outpainter.outpaint(
                     source: rgb, canvasWidth: W, canvasHeight: H,
                     originX: Int(rect.minX), originY: Int(rect.minY),
+                    guide: guideProvider,
                     progress: { p in
                         guard p - lastSent >= 0.005 || p >= 1 else { return }
                         lastSent = p

@@ -28,6 +28,8 @@
 	<string>13.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>ResizerUpdateRepository</key>
+	<string>yalyangore/resizer</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

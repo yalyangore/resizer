@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 
 public struct OutpaintCancelled: Error {}
@@ -6,11 +7,18 @@ public struct OutpaintCancelled: Error {}
 /// missing regions from patches of the image itself.
 ///
 /// The engine is a multi-scale, PatchMatch-based image completion
-/// (Wexler et al. "Space-Time Completion" + Barnes et al. "PatchMatch"),
-/// with a positional prior that makes side strips borrow content from the
-/// same rows (and top/bottom strips from the same columns), so skies stay
-/// skies and floors stay floors.
+/// (Wexler et al. "Space-Time Completion" + Barnes et al. "PatchMatch"):
+/// * a positional prior makes side strips borrow content from the same rows
+///   (and top/bottom strips from the same columns);
+/// * an optional low-resolution *structure guide* (e.g. from the LaMa neural
+///   network) decides what goes where; patches then add real full-resolution
+///   texture while staying anchored to the guide;
+/// * PatchMatch and voting run on all CPU cores.
 public enum Outpainter {
+
+    /// Produces a structure guide for `canvas` (hole pixels are black) at the
+    /// same size, or nil to fall back to the purely patch-based mode.
+    public typealias GuideProvider = (_ canvas: RGBImage, _ hole: [Bool]) throws -> RGBImage?
 
     public struct Options {
         /// Patch radius; patches are (2r+1)x(2r+1).
@@ -27,10 +35,21 @@ public enum Outpainter {
         public var positionPrior: Float = 100
         /// Percentile of patch distances used as the voting bandwidth.
         public var votePercentile: Double = 0.4
+        /// With a guide, synthesis starts at the pyramid level whose larger side
+        /// is at most this size (the guide's effective resolution).
+        public var guideResolution: Int = 256
+        /// Weight of "stay close to the guide" in the patch distance.
+        public var guideWeight: Float = 0.5
+        /// Number of pyramid levels (from the start level up) anchored to the guide.
+        public var guideLevels: Int = 2
+        /// Worker threads; 0 = all active processors.
+        public var threads: Int = 0
         public var seed: UInt64 = 1
 
         public init() {}
     }
+
+    // MARK: - Outpainting
 
     /// Places `source` at (`originX`, `originY`) on a `canvasWidth` x `canvasHeight`
     /// canvas and fills everything around it.
@@ -38,6 +57,7 @@ public enum Outpainter {
                                 canvasWidth W: Int, canvasHeight H: Int,
                                 originX: Int, originY: Int,
                                 options: Options = Options(),
+                                guide guideProvider: GuideProvider? = nil,
                                 progress: ((Double) -> Void)? = nil,
                                 isCancelled: (() -> Bool)? = nil) throws -> RGBImage {
         precondition(W > 0 && H > 0, "canvas must not be empty")
@@ -93,8 +113,24 @@ public enum Outpainter {
             }
         }
 
-        let filled = try complete(image: work, hole: hole, axis: axis, options: options,
-                                  progress: progress, isCancelled: isCancelled)
+        // Optional neural structure guide (counts as the first 10% of progress).
+        var guide: RGBImage? = nil
+        var guideShare = 0.0
+        if let provider = guideProvider {
+            if isCancelled?() == true { throw OutpaintCancelled() }
+            if let g = try provider(work, hole), g.width == ww, g.height == wh {
+                guide = g
+                guideShare = 0.1
+                progress?(guideShare)
+            }
+        }
+        let share = guideShare
+        var scaledProgress: ((Double) -> Void)? = nil
+        if let progress {
+            scaledProgress = { v in progress(share + (1 - share) * v) }
+        }
+        let filled = try complete(image: work, hole: hole, axis: axis, guide: guide, options: options,
+                                  progress: scaledProgress, isCancelled: isCancelled)
 
         // Back to full resolution, keeping the original pixels untouched.
         var result = (ww == W && wh == H) ? filled : filled.resized(width: W, height: H)
@@ -121,23 +157,35 @@ public enum Outpainter {
 
     /// Fills the pixels where `hole` is true. `axis` holds two weights per pixel
     /// (for |dy| and |dx| between a target and its source patch); pass nil for none.
+    /// `guide` (same size) is an optional rough estimate of the whole image.
     public static func complete(image: RGBImage, hole: [Bool], axis: [Float]? = nil,
+                                guide: RGBImage? = nil,
                                 options: Options = Options(),
                                 progress: ((Double) -> Void)? = nil,
                                 isCancelled: (() -> Bool)? = nil) throws -> RGBImage {
         let w0 = image.width, h0 = image.height
         precondition(hole.count == w0 * h0, "mask size mismatch")
         precondition(axis == nil || axis!.count == w0 * h0 * 2, "axis size mismatch")
+        precondition(guide == nil || (guide!.width == w0 && guide!.height == h0), "guide size mismatch")
         guard hole.contains(true) else { return image }
-        guard hole.contains(false) else { return image }
+        guard hole.contains(false) else {
+            return guide ?? image
+        }
 
         let R = options.patchRadius
         let P = 2 * R + 1
+        let threads = options.threads > 0 ? options.threads : max(1, ProcessInfo.processInfo.activeProcessorCount)
 
-        // Too small for patches: just smear the known colours outward.
+        // Too small for patches: use the guide or smear the known colours outward.
         if w0 < P || h0 < P {
             var img = image.pixels
-            diffuseFill(&img, hole: hole, w: w0, h: h0)
+            if let guide {
+                for i in 0..<(w0 * h0) where hole[i] {
+                    for c in 0..<3 { img[3 * i + c] = guide.pixels[3 * i + c] }
+                }
+            } else {
+                diffuseFill(&img, hole: hole, w: w0, h: h0)
+            }
             return RGBImage(width: w0, height: h0, pixels: img)
         }
 
@@ -150,13 +198,20 @@ public enum Outpainter {
         }
         let L = levels.count
 
-        // Progress bookkeeping: cost ~ hole pixels x iterations.
+        // With a guide we start at the level matching the guide's resolution.
+        var start = L - 1
+        if guide != nil {
+            start = 0
+            while start < L - 1 && max(levels[start].w, levels[start].h) > options.guideResolution { start += 1 }
+        }
+
         func iterations(_ li: Int) -> Int {
-            if li == L - 1 { return options.coarseIterations }
+            if li == L - 1 && guide == nil { return options.coarseIterations }
             return li == 0 ? options.fineIterations : options.middleIterations
         }
+        // Progress bookkeeping: cost ~ hole pixels x iterations.
         var totalCost = 0.0
-        for li in 0..<L {
+        for li in 0...start {
             let holes = levels[li].hole.reduce(0) { $0 + ($1 ? 1 : 0) }
             totalCost += Double(holes) * Double(iterations(li) + 1)
         }
@@ -166,15 +221,26 @@ public enum Outpainter {
         var prevNNF: [Int32]? = nil
         var prevW = 0, prevH = 0
 
-        for li in stride(from: L - 1, through: 0, by: -1) {
+        for li in stride(from: start, through: 0, by: -1) {
             var lv = levels[li]
             let w = lv.w, h = lv.h
             let holes = Double(lv.hole.reduce(0) { $0 + ($1 ? 1 : 0) })
 
+            // Guide at this level's size.
+            let levelGuide: [Float]? = guide.map { g in
+                (g.width == w && g.height == h) ? g.pixels : g.resized(width: w, height: h).pixels
+            }
+
             // Source candidates (patch entirely known) and targets (patch touches the hole).
             let sets = patchSets(hole: lv.hole, w: w, h: h, R: R)
             if sets.validList.isEmpty || sets.targets.isEmpty || w < P || h < P {
-                diffuseFill(&lv.img, hole: lv.hole, w: w, h: h)
+                if let lg = levelGuide {
+                    for i in 0..<(w * h) where lv.hole[i] {
+                        for c in 0..<3 { lv.img[3 * i + c] = lg[3 * i + c] }
+                    }
+                } else {
+                    diffuseFill(&lv.img, hole: lv.hole, w: w, h: h)
+                }
                 levels[li] = lv
                 prevNNF = nil
                 doneCost += holes * Double(iterations(li) + 1)
@@ -223,11 +289,12 @@ public enum Outpainter {
                     }
                     nnf[ti] = chosen >= 0 ? chosen : randomSource()
                 }
+                vote(img: &lv.img, hole: lv.hole, isTarget: sets.isTarget, w: w, h: h, R: R,
+                     targets: sets.targets, nnf: nnf, dist: dist, percentile: nil, threads: threads)
             } else {
-                // Coarsest level: start every target from the nearest fully known
-                // patch (clamped into the known area), i.e. a coherent "continue the
+                // First level: start every target from the nearest fully known
+                // patch (clamped into the known area), a coherent "continue the
                 // edge" guess that keeps structures in phase; EM refines it.
-                diffuseFill(&lv.img, hole: lv.hole, w: w, h: h)
                 var vy0 = Int.max, vy1 = Int.min, vx0 = Int.max, vx1 = Int.min
                 for v in sets.validList {
                     let vi = Int(v)
@@ -240,21 +307,36 @@ public enum Outpainter {
                     let sx = min(max(ti % w, vx0), vx1)
                     nnf[ti] = sets.valid[sy * w + sx] ? Int32(sy * w + sx) : randomSource()
                 }
+                if let lg = levelGuide {
+                    // The guide is the initial estimate of the missing area.
+                    for i in 0..<(w * h) where lv.hole[i] {
+                        for c in 0..<3 { lv.img[3 * i + c] = lg[3 * i + c] }
+                    }
+                } else {
+                    diffuseFill(&lv.img, hole: lv.hole, w: w, h: h)
+                    vote(img: &lv.img, hole: lv.hole, isTarget: sets.isTarget, w: w, h: h, R: R,
+                         targets: sets.targets, nnf: nnf, dist: dist, percentile: nil, threads: threads)
+                }
             }
-            vote(img: &lv.img, hole: lv.hole, w: w, h: h, R: R, targets: sets.targets,
-                 nnf: nnf, dist: dist, percentile: nil)
             doneCost += holes
             progress?(min(1, doneCost / totalCost))
+
+            // Anchor the coarse levels to the guide.
+            let anchored = levelGuide != nil && li >= start - (options.guideLevels - 1)
+            let beta: Float = anchored ? options.guideWeight : 0
+            let chunks = makeChunks(targets: sets.targets, w: w, threads: threads)
 
             let em = iterations(li)
             for e in 0..<em {
                 if isCancelled?() == true { throw OutpaintCancelled() }
-                patchMatch(img: lv.img, w: w, h: h, R: R, valid: sets.valid, isTarget: sets.isTarget,
-                           targets: sets.targets, nnf: &nnf, dist: &dist,
+                patchMatch(img: lv.img, guide: anchored ? levelGuide : nil, beta: beta,
+                           w: w, h: h, R: R, valid: sets.valid, isTarget: sets.isTarget,
+                           targets: sets.targets, chunks: chunks, nnf: &nnf, dist: &dist,
                            iterations: li > 0 ? 4 : 2, ax: ax, lam: lam,
-                           rng: &rng, firstForward: e % 2 == 0)
-                vote(img: &lv.img, hole: lv.hole, w: w, h: h, R: R, targets: sets.targets,
-                     nnf: nnf, dist: dist, percentile: options.votePercentile)
+                           seed: rng.next(), firstForward: e % 2 == 0)
+                vote(img: &lv.img, hole: lv.hole, isTarget: sets.isTarget, w: w, h: h, R: R,
+                     targets: sets.targets, nnf: nnf, dist: dist,
+                     percentile: options.votePercentile, threads: threads)
                 doneCost += holes
                 progress?(min(1, doneCost / totalCost))
             }
@@ -403,107 +485,168 @@ public enum Outpainter {
     // MARK: - PatchMatch
 
     @inline(__always)
-    static func patchDistance(_ img: UnsafePointer<Float>, w: Int, R: Int,
-                              t: Int, s: Int, limit: Float) -> Float {
+    static func patchDistance(_ img: UnsafePointer<Float>, guide: UnsafePointer<Float>?, beta: Float,
+                              w: Int, R: Int, t: Int, s: Int, limit: Float) -> Float {
         var d: Float = 0
         let rowLen = (2 * R + 1) * 3
         var tRow = (t - R * w - R) * 3
         var sRow = (s - R * w - R) * 3
         let rowStep = w * 3
-        for _ in 0...(2 * R) {
-            for k in 0..<rowLen {
-                let e = img[tRow + k] - img[sRow + k]
-                d += e * e
+        if let g = guide {
+            for _ in 0...(2 * R) {
+                for k in 0..<rowLen {
+                    let sv = img[sRow + k]
+                    let e = img[tRow + k] - sv
+                    let q = g[tRow + k] - sv
+                    d += e * e + beta * q * q
+                }
+                if d >= limit { return d }
+                tRow += rowStep
+                sRow += rowStep
             }
-            if d >= limit { return d }
-            tRow += rowStep
-            sRow += rowStep
+        } else {
+            for _ in 0...(2 * R) {
+                for k in 0..<rowLen {
+                    let e = img[tRow + k] - img[sRow + k]
+                    d += e * e
+                }
+                if d >= limit { return d }
+                tRow += rowStep
+                sRow += rowStep
+            }
         }
         return d
     }
 
-    static func patchMatch(img: [Float], w: Int, h: Int, R: Int,
-                           valid: [Bool], isTarget: [Bool], targets: [Int32],
+    /// Splits the (row-major) target list into chunks of whole rows. Chunks are
+    /// processed in two phases (even, then odd) so that neighbouring chunks never
+    /// run concurrently; this keeps propagation across chunk borders race-free.
+    static func makeChunks(targets: [Int32], w: Int, threads: Int) -> [Range<Int>] {
+        let n = targets.count
+        guard n > 0 else { return [] }
+        let wanted = threads <= 1 ? 1 : min(4 * threads, max(1, n / 512))
+        guard wanted > 1 else { return [0..<n] }
+        let approx = max(1, n / wanted)
+        var chunks: [Range<Int>] = []
+        var start = 0
+        while start < n {
+            var end = min(n, start + approx)
+            // Extend to the end of the current row.
+            if end < n {
+                let row = Int(targets[end - 1]) / w
+                while end < n && Int(targets[end]) / w == row { end += 1 }
+            }
+            chunks.append(start..<end)
+            start = end
+        }
+        return chunks
+    }
+
+    static func patchMatch(img: [Float], guide: [Float]?, beta: Float,
+                           w: Int, h: Int, R: Int,
+                           valid: [Bool], isTarget: [Bool], targets: [Int32], chunks: [Range<Int>],
                            nnf: inout [Int32], dist: inout [Float],
                            iterations: Int, ax: [Float], lam: Float,
-                           rng: inout SplitMix64, firstForward: Bool) {
-        let n = targets.count
+                           seed: UInt64, firstForward: Bool) {
+        let maxRadius = max(w, h)
+        let guideArray = guide ?? []
         img.withUnsafeBufferPointer { imgBuf in
-            let ip = imgBuf.baseAddress!
-            valid.withUnsafeBufferPointer { valid in
-                isTarget.withUnsafeBufferPointer { isTarget in
-                    ax.withUnsafeBufferPointer { ax in
-                        nnf.withUnsafeMutableBufferPointer { nnf in
-                            dist.withUnsafeMutableBufferPointer { dist in
-                                func penalty(_ t: Int, _ ty: Int, _ tx: Int, _ s: Int) -> Float {
-                                    let sy = s / w, sx = s % w
-                                    return lam * (ax[2 * t] * Float(abs(ty - sy)) + ax[2 * t + 1] * Float(abs(tx - sx)))
-                                }
+            guideArray.withUnsafeBufferPointer { gBuf in
+                valid.withUnsafeBufferPointer { valid in
+                    isTarget.withUnsafeBufferPointer { isTarget in
+                        targets.withUnsafeBufferPointer { targets in
+                            ax.withUnsafeBufferPointer { ax in
+                                nnf.withUnsafeMutableBufferPointer { nnf in
+                                    dist.withUnsafeMutableBufferPointer { dist in
+                                        let ip = imgBuf.baseAddress!
+                                        let gp: UnsafePointer<Float>? = guide == nil ? nil : gBuf.baseAddress
 
-                                // Distances for the current field (the image changed).
-                                for k in 0..<n {
-                                    let t = Int(targets[k])
-                                    let s = Int(nnf[t])
-                                    dist[t] = patchDistance(ip, w: w, R: R, t: t, s: s, limit: .infinity)
-                                        + penalty(t, t / w, t % w, s)
-                                }
+                                        func penalty(_ t: Int, _ ty: Int, _ tx: Int, _ s: Int) -> Float {
+                                            let sy = s / w, sx = s % w
+                                            return lam * (ax[2 * t] * Float(abs(ty - sy)) + ax[2 * t + 1] * Float(abs(tx - sx)))
+                                        }
 
-                                let maxRadius = max(w, h)
-                                for it in 0..<iterations {
-                                    let forward = (it % 2 == 0) == firstForward
-                                    let step = forward ? 1 : -1
-                                    var k = forward ? 0 : n - 1
-                                    while k >= 0 && k < n {
-                                        defer { k += step }
-                                        let t = Int(targets[k])
-                                        let ty = t / w, tx = t % w
-                                        var best = Int(nnf[t])
-                                        var bestD = dist[t]
-
-                                        func tryCandidate(_ cy: Int, _ cx: Int) {
-                                            if cy < R || cy >= h - R || cx < R || cx >= w - R { return }
-                                            let c = cy * w + cx
-                                            if c == best || !valid[c] { return }
-                                            let p = penalty(t, ty, tx, c)
-                                            if p >= bestD { return }
-                                            let d = patchDistance(ip, w: w, R: R, t: t, s: c, limit: bestD - p) + p
-                                            if d < bestD {
-                                                bestD = d
-                                                best = c
+                                        // Distances for the current field (the image changed).
+                                        DispatchQueue.concurrentPerform(iterations: chunks.count) { c in
+                                            for k in chunks[c] {
+                                                let t = Int(targets[k])
+                                                let s = Int(nnf[t])
+                                                dist[t] = patchDistance(ip, guide: gp, beta: beta, w: w, R: R,
+                                                                        t: t, s: s, limit: .infinity)
+                                                    + penalty(t, t / w, t % w, s)
                                             }
                                         }
 
-                                        // Propagation from the already-visited neighbours.
-                                        let ny = ty - step
-                                        if ny >= 0 && ny < h {
-                                            let nb = ny * w + tx
-                                            if isTarget[nb] {
-                                                let s = Int(nnf[nb])
-                                                tryCandidate(s / w + step, s % w)
-                                            }
-                                        }
-                                        let nx = tx - step
-                                        if nx >= 0 && nx < w {
-                                            let nb = ty * w + nx
-                                            if isTarget[nb] {
-                                                let s = Int(nnf[nb])
-                                                tryCandidate(s / w, s % w + step)
+                                        func runChunk(_ c: Int, iteration it: Int) {
+                                            var rng = SplitMix64(seed: seed &+ UInt64(c) &* 0x9E37_79B9 &+ UInt64(it) &* 0x85EB_CA6B)
+                                            let range = chunks[c]
+                                            let forward = (it % 2 == 0) == firstForward
+                                            let step = forward ? 1 : -1
+                                            var k = forward ? range.lowerBound : range.upperBound - 1
+                                            while k >= range.lowerBound && k < range.upperBound {
+                                                defer { k += step }
+                                                let t = Int(targets[k])
+                                                let ty = t / w, tx = t % w
+                                                var best = Int(nnf[t])
+                                                var bestD = dist[t]
+
+                                                func tryCandidate(_ cy: Int, _ cx: Int) {
+                                                    if cy < R || cy >= h - R || cx < R || cx >= w - R { return }
+                                                    let c = cy * w + cx
+                                                    if c == best || !valid[c] { return }
+                                                    let p = penalty(t, ty, tx, c)
+                                                    if p >= bestD { return }
+                                                    let d = patchDistance(ip, guide: gp, beta: beta, w: w, R: R,
+                                                                          t: t, s: c, limit: bestD - p) + p
+                                                    if d < bestD {
+                                                        bestD = d
+                                                        best = c
+                                                    }
+                                                }
+
+                                                // Propagation from the already-visited neighbours.
+                                                let ny = ty - step
+                                                if ny >= 0 && ny < h {
+                                                    let nb = ny * w + tx
+                                                    if isTarget[nb] {
+                                                        let s = Int(nnf[nb])
+                                                        tryCandidate(s / w + step, s % w)
+                                                    }
+                                                }
+                                                let nx = tx - step
+                                                if nx >= 0 && nx < w {
+                                                    let nb = ty * w + nx
+                                                    if isTarget[nb] {
+                                                        let s = Int(nnf[nb])
+                                                        tryCandidate(s / w, s % w + step)
+                                                    }
+                                                }
+
+                                                // Random search around the current best.
+                                                var radius = maxRadius
+                                                while radius >= 1 {
+                                                    let by = best / w, bx = best % w
+                                                    let span = UInt64(2 * radius + 1)
+                                                    let cy = by + Int(rng.next() % span) - radius
+                                                    let cx = bx + Int(rng.next() % span) - radius
+                                                    tryCandidate(cy, cx)
+                                                    radius /= 2
+                                                }
+
+                                                nnf[t] = Int32(best)
+                                                dist[t] = bestD
                                             }
                                         }
 
-                                        // Random search around the current best.
-                                        var radius = maxRadius
-                                        while radius >= 1 {
-                                            let by = best / w, bx = best % w
-                                            let span = UInt64(2 * radius + 1)
-                                            let cy = by + Int(rng.next() % span) - radius
-                                            let cx = bx + Int(rng.next() % span) - radius
-                                            tryCandidate(cy, cx)
-                                            radius /= 2
+                                        let even = stride(from: 0, to: chunks.count, by: 2).map { $0 }
+                                        let odd = stride(from: 1, to: chunks.count, by: 2).map { $0 }
+                                        for it in 0..<iterations {
+                                            for phase in [even, odd] where !phase.isEmpty {
+                                                DispatchQueue.concurrentPerform(iterations: phase.count) { j in
+                                                    runChunk(phase[j], iteration: it)
+                                                }
+                                            }
                                         }
-
-                                        nnf[t] = Int32(best)
-                                        dist[t] = bestD
                                     }
                                 }
                             }
@@ -517,10 +660,11 @@ public enum Outpainter {
     // MARK: - Voting
 
     /// Reconstructs hole pixels as the weighted mean of the overlapping source
-    /// patches. `percentile == nil` means uniform weights.
-    static func vote(img: inout [Float], hole: [Bool], w: Int, h: Int, R: Int,
-                     targets: [Int32], nnf: [Int32], dist: [Float], percentile: Double?) {
-        var sigma2: Float = 0
+    /// patches. `percentile == nil` means uniform weights. Parallel over rows.
+    static func vote(img: inout [Float], hole: [Bool], isTarget: [Bool], w: Int, h: Int, R: Int,
+                     targets: [Int32], nnf: [Int32], dist: [Float], percentile: Double?, threads: Int) {
+        // Per-target weights.
+        var weight = [Float](repeating: 0, count: w * h)
         if let pct = percentile {
             // Bandwidth from (a sample of) the distance distribution.
             let n = targets.count
@@ -534,37 +678,59 @@ public enum Outpainter {
             }
             sample.sort()
             let idx = min(sample.count - 1, max(0, Int(Double(sample.count - 1) * pct)))
-            sigma2 = sample[idx] + 1e-6
+            let sigma2 = sample[idx] + 1e-6
+            for t32 in targets {
+                let t = Int(t32)
+                // Floor keeps every pixel covered and avoids denormal sums.
+                weight[t] = max(expf(-dist[t] / (2 * sigma2)), 1e-6)
+            }
+        } else {
+            for t32 in targets { weight[Int(t32)] = 1 }
         }
 
-        var acc = [Float](repeating: 0, count: w * h * 3)
-        var wsum = [Float](repeating: 0, count: w * h)
-        img.withUnsafeMutableBufferPointer { im in
-            hole.withUnsafeBufferPointer { hole in
-                acc.withUnsafeMutableBufferPointer { acc in
-                    wsum.withUnsafeMutableBufferPointer { wsum in
-                        for t32 in targets {
-                            let t = Int(t32)
-                            let s = Int(nnf[t])
-                            // Floor keeps every pixel covered and avoids denormal sums.
-                            let wt: Float = percentile == nil ? 1 : max(expf(-dist[t] / (2 * sigma2)), 1e-6)
-                            for dy in -R...R {
-                                for dx in -R...R {
-                                    let p = t + dy * w + dx
-                                    if !hole[p] { continue }
-                                    let q = s + dy * w + dx
-                                    acc[3 * p] += wt * im[3 * q]
-                                    acc[3 * p + 1] += wt * im[3 * q + 1]
-                                    acc[3 * p + 2] += wt * im[3 * q + 2]
-                                    wsum[p] += wt
+        let src = img
+        let blocks = max(1, min(h, threads * 4))
+        let rowsPerBlock = (h + blocks - 1) / blocks
+        src.withUnsafeBufferPointer { src in
+            img.withUnsafeMutableBufferPointer { out in
+                hole.withUnsafeBufferPointer { hole in
+                    isTarget.withUnsafeBufferPointer { isTarget in
+                        nnf.withUnsafeBufferPointer { nnf in
+                            weight.withUnsafeBufferPointer { weight in
+                                DispatchQueue.concurrentPerform(iterations: blocks) { b in
+                                    let yStart = b * rowsPerBlock
+                                    let yEnd = min(h, yStart + rowsPerBlock)
+                                    if yStart >= yEnd { return }
+                                    for y in yStart..<yEnd {
+                                        for x in 0..<w {
+                                            let p = y * w + x
+                                            if !hole[p] { continue }
+                                            var r: Float = 0, g: Float = 0, bl: Float = 0, ws: Float = 0
+                                            for dy in -R...R {
+                                                let cy = y - dy
+                                                if cy < R || cy >= h - R { continue }
+                                                for dx in -R...R {
+                                                    let cx = x - dx
+                                                    if cx < R || cx >= w - R { continue }
+                                                    let t = cy * w + cx
+                                                    if !isTarget[t] { continue }
+                                                    let wt = weight[t]
+                                                    let q = (Int(nnf[t]) + dy * w + dx) * 3
+                                                    r += wt * src[q]
+                                                    g += wt * src[q + 1]
+                                                    bl += wt * src[q + 2]
+                                                    ws += wt
+                                                }
+                                            }
+                                            if ws > 0 {
+                                                out[3 * p] = r / ws
+                                                out[3 * p + 1] = g / ws
+                                                out[3 * p + 2] = bl / ws
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        for p in 0..<(w * h) where hole[p] && wsum[p] > 0 {
-                            let ws = wsum[p]
-                            im[3 * p] = acc[3 * p] / ws
-                            im[3 * p + 1] = acc[3 * p + 1] / ws
-                            im[3 * p + 2] = acc[3 * p + 2] / ws
                         }
                     }
                 }

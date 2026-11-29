@@ -22,17 +22,35 @@ jobs:
       - name: Tests
         run: swift test -c release -Xswiftc -enable-testing
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache LaMa model
+        id: model-cache
+        uses: actions/cache@v4
+        with:
+          path: Models
+          key: lama-coreml-${{ hashFiles('scripts/convert_lama.py', 'scripts/prepare_model.sh') }}
+
+      - name: Prepare LaMa model (download, convert, validate, compile)
+        if: steps.model-cache.outputs.cache-hit != 'true'
+        run: PYTHON=python3.12 scripts/prepare_model.sh
+
       - name: Version
         id: version
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "version=1.0.0" >> "$GITHUB_OUTPUT"
+            echo "version=0.0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build app and DMG
-        run: scripts/build_dmg.sh "${{ steps.version.outputs.version }}"
+        run: REQUIRE_MODEL=1 scripts/build_dmg.sh "${{ steps.version.outputs.version }}"
+
+      - name: Self-test (model + engine inside the built app)
+        run: build/Resizer.app/Contents/MacOS/Resizer --self-test
 
       - name: Smoke test (app launches)
         run: |
@@ -53,3 +71,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: build/*.dmg
+          generate_release_notes: true

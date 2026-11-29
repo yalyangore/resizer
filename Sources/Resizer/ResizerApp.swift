@@ -15,17 +15,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct ResizerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var model = AppModel()
+    @StateObject private var updater = Updater()
+
+    init() {
+        // Headless self-test used by CI: `Resizer --self-test`.
+        if CommandLine.arguments.contains("--self-test") {
+            exit(SelfTest.run() ? 0 : 1)
+        }
+    }
 
     var body: some Scene {
         WindowGroup("Resizer") {
             ContentView()
                 .environmentObject(model)
+                .environmentObject(updater)
                 .frame(minWidth: 860, minHeight: 560)
         }
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("Відкрити…") { model.openPanel() }
                     .keyboardShortcut("o")
+            }
+            CommandGroup(after: .appInfo) {
+                Button("Перевірити оновлення…") { updater.check() }
+                    .disabled(updater.isBusy)
             }
             CommandGroup(replacing: .saveItem) {
                 Button("Зберегти…") { model.savePanel() }
