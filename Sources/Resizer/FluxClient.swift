@@ -256,12 +256,12 @@ enum FluxClient {
             guard let pj = try JSONSerialization.jsonObject(with: pdata) as? [String: Any] else { continue }
             let state = (pj["status"] as? String) ?? ""
             // The service rarely reports progress; estimate it from the elapsed time.
-            let elapsed = Date().timeIntervalSince(started)
-            var p = 1 - exp(-elapsed / (typicalSeconds / 2))
+            let busy: Double = Date().timeIntervalSince(started)
+            var p: Double = 1 - Foundation.exp(-busy / (typicalSeconds / 2))
             if let reported = pj["progress"] as? Double, reported > 0 { p = max(p * 0.5, min(1, reported)) }
             progress(0.12 + 0.78 * min(0.98, p))
             if state != "Ready" {
-                status(state == "Pending" || state.isEmpty ? "FLUX: генерація… \(Int(elapsed)) с" : "FLUX: \(state.lowercased())… \(Int(elapsed)) с")
+                status(state == "Pending" || state.isEmpty ? "FLUX: генерація… \(Int(busy)) с" : "FLUX: \(state.lowercased())… \(Int(busy)) с")
             }
             switch state {
             case "Ready":
