@@ -45,6 +45,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var result: CGImage?
     @Published private(set) var isProcessing = false
     @Published private(set) var progress: Double = 0
+    /// Human-readable step shown next to the progress bar.
+    @Published private(set) var stage: String = ""
     @Published var errorMessage: String?
 
     private var cancelFlag: CancelFlag?
@@ -144,14 +146,19 @@ final class AppModel: ObservableObject {
         cancelFlag = flag
         isProcessing = true
         progress = 0
+        stage = "Домальовую…"
         errorMessage = nil
 
         let model = self
         var guide: Outpainter.GuideProvider? = nil
         if useSmartMode && smartModeAvailable {
             guide = { canvas, hole in
-                // If the network fails for any reason, fall back to patches only.
-                try? LaMaGuide.shared.makeGuide(canvas: canvas, hole: hole)
+                Task { @MainActor in model.setStage("Нейромережа аналізує зображення…", flag: flag) }
+                // On failure or timeout fall back to patches only.
+                let g = try LaMaGuide.shared.makeGuide(canvas: canvas, hole: hole, timeout: 90,
+                                                       isCancelled: { flag.isCancelled })
+                Task { @MainActor in model.setStage("Домальовую…", flag: flag) }
+                return g
             }
         }
         let guideProvider = guide
@@ -179,6 +186,11 @@ final class AppModel: ObservableObject {
             }
             await model.finish(outcome, flag: flag)
         }
+    }
+
+    private func setStage(_ text: String, flag: CancelFlag) {
+        guard cancelFlag === flag else { return }
+        stage = text
     }
 
     private func updateProgress(_ p: Double, flag: CancelFlag) {

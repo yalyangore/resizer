@@ -30,10 +30,36 @@ final class LaMaGuide: @unchecked Sendable {
                           userInfo: [NSLocalizedDescriptionKey: "Модель LaMa не знайдена в застосунку."])
         }
         let config = MLModelConfiguration()
-        config.computeUnits = .all
+        // The Neural Engine compiler can take minutes (or stall) on this model's
+        // FFT layers on first use; CPU+GPU starts in seconds.
+        config.computeUnits = .cpuAndGPU
         let m = try MLModel(contentsOf: url, configuration: config)
         model = m
         return m
+    }
+
+    /// Loads the model in the background so the first run starts quickly.
+    func warmUp() {
+        DispatchQueue.global(qos: .utility).async { _ = try? self.loadedModel() }
+    }
+
+    /// Runs `makeGuide` but gives up after `timeout` seconds (returns nil, so the
+    /// caller falls back to the classic mode) and stops waiting when cancelled.
+    func makeGuide(canvas: RGBImage, hole: [Bool], timeout: TimeInterval,
+                   isCancelled: @escaping () -> Bool) throws -> RGBImage? {
+        final class Box: @unchecked Sendable { var value: RGBImage? }
+        let box = Box()
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            box.value = try? self.makeGuide(canvas: canvas, hole: hole)
+            done.signal()
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        while done.wait(timeout: .now() + 0.2) == .timedOut {
+            if isCancelled() { throw OutpaintCancelled() }
+            if Date() > deadline { return nil }
+        }
+        return box.value
     }
 
     /// Returns a guide image of the same size as `canvas`.

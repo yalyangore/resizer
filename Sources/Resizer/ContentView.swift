@@ -104,8 +104,13 @@ private struct Sidebar: View {
 
                     section("") {
                         if model.isProcessing {
-                            ProgressView(value: model.progress) {
-                                Text("Домальовую… \(Int(model.progress * 100))%").monospacedDigit()
+                            if model.progress <= 0 {
+                                ProgressView { Text(model.stage) }
+                                    .progressViewStyle(.linear)
+                            } else {
+                                ProgressView(value: model.progress) {
+                                    Text("\(model.stage) \(Int(model.progress * 100))%").monospacedDigit()
+                                }
                             }
                             Button("Скасувати", role: .cancel) { model.cancel() }
                         } else {

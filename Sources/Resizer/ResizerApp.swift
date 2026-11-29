@@ -22,6 +22,7 @@ struct ResizerApp: App {
         if CommandLine.arguments.contains("--self-test") {
             exit(SelfTest.run() ? 0 : 1)
         }
+        if LaMaGuide.shared.isAvailable { LaMaGuide.shared.warmUp() }
     }
 
     var body: some Scene {
