@@ -122,10 +122,17 @@ private struct Sidebar: View {
                         }
                         .labelsHidden()
                         if model.engine == .flux {
-                            TextField("Що має з'явитися (необов'язково)", text: $model.prompt, axis: .vertical)
+                            TextField("Що має з'явитися — англійською (необов'язково)", text: $model.prompt, axis: .vertical)
                                 .lineLimit(1...3)
                                 .textFieldStyle(.roundedBorder)
-                                .help("Опис англійською працює найкраще, напр. «golden coins and red lanterns». Порожнє поле: FLUX сам продовжить сцену.")
+                                .help("Лише англійською, напр. «tiger ears and pots of gold coins». Порожнє поле: FLUX сам продовжить сцену.")
+                            if FluxClient.containsNonLatinLetters(model.prompt) {
+                                Label("FLUX розуміє лише англійську, а незрозумілий опис малює як «напис». Цей опис не буде надіслано — напишіть англійською, напр. «tiger ears and pots of gold coins».",
+                                      systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                             let cost = Double(model.variantCount) * FluxClient.approxPricePerImage
                             Text("≈ $\(String(format: "%.2f", cost)) за \(model.variantCount) зобр. Запити йдуть на api.bfl.ai, оплата з вашого рахунку BFL.")
                                 .font(.caption).foregroundStyle(.secondary)

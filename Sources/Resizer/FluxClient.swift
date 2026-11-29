@@ -88,8 +88,7 @@ enum FluxClient {
             "prompt_upsampling": false,
             "seed": Int(seed % 2_147_483_647),
         ]
-        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        body["prompt"] = trimmed
+        body["prompt"] = fullPrompt(prompt)
 
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
@@ -150,6 +149,23 @@ enum FluxClient {
             throw Failure(message: "Не вдалося прочитати зображення від FLUX.")
         }
         return MaskOps.composite(base: canvas, fill: result, hole: hole)
+    }
+
+    /// Always tells FLUX to continue the existing picture; FLUX only understands
+    /// English, and text it cannot parse tends to be drawn as lettering, so a
+    /// non-Latin user description is not sent.
+    static let basePrompt = "Seamlessly extend the existing image: continue the same scene, objects, background, colors, lighting and art style naturally. No text, no letters, no captions, no logos, no watermark, no borders."
+
+    static func containsNonLatinLetters(_ text: String) -> Bool {
+        text.unicodeScalars.contains { s in
+            CharacterSet.letters.contains(s) && !(s.value < 0x250) // beyond Latin / Latin Extended
+        }
+    }
+
+    static func fullPrompt(_ user: String) -> String {
+        let t = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty || containsNonLatinLetters(t) { return basePrompt }
+        return "\(t). \(basePrompt)"
     }
 
     private static func check(_ response: URLResponse, _ data: Data) throws {
