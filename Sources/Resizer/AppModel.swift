@@ -52,7 +52,7 @@ final class GuideCache: @unchecked Sendable {
 enum Engine: String, CaseIterable, Identifiable {
     case offline, flux
     var id: String { rawValue }
-    var name: String { self == .offline ? "Офлайн (безкоштовно)" : "FLUX Fill (платно)" }
+    var name: String { self == .offline ? "Офлайн (безкоштовно)" : "FLUX (платно)" }
 }
 
 enum EditMode: String, CaseIterable, Identifiable {
@@ -79,10 +79,16 @@ final class AppModel: ObservableObject {
     /// Neural structure guide (LaMa) + patch texture; off = patches only.
     @Published var useSmartMode: Bool = LaMaGuide.shared.isAvailable
     var smartModeAvailable: Bool { LaMaGuide.shared.isAvailable }
-    /// Offline engine, or the paid FLUX Fill service.
+    /// Offline engine, or the paid FLUX service.
     @Published var engine: Engine = Engine(rawValue: UserDefaults.standard.string(forKey: "engine") ?? "") ?? .offline {
         didSet { UserDefaults.standard.set(engine.rawValue, forKey: "engine") }
     }
+    /// Which FLUX model to use (Outpainting only works for canvas expansion).
+    @Published var fluxModel: FluxModel = FluxModel(rawValue: UserDefaults.standard.string(forKey: "fluxModel") ?? "") ?? .outpainting {
+        didSet { UserDefaults.standard.set(fluxModel.rawValue, forKey: "fluxModel") }
+    }
+    /// The model a run will actually use in the current mode.
+    var effectiveFluxModel: FluxModel { fluxModel.supports(fill: mode == .fill) ? fluxModel : .flux2 }
     /// Optional description of what should appear (FLUX only).
     @Published var prompt: String = ""
     var fluxReady: Bool { FluxAccounts.shared.isSignedIn }
@@ -291,6 +297,7 @@ final class AppModel: ObservableObject {
             return
         }
         let useFlux = engine == .flux
+        let fluxModelToUse = effectiveFluxModel
         let fluxKey = FluxAccounts.shared.activeKey
         let fluxAccountID = FluxAccounts.shared.activeID
         let promptText = prompt
@@ -371,8 +378,10 @@ final class AppModel: ObservableObject {
                             hole = c.hole
                         }
                         await model.updateProgress(Double(i) / Double(n), flag: flag)
-                        filled = try await FluxClient.fill(
-                            canvas: canvas, hole: hole, prompt: promptText, seed: job.seed, apiKey: fluxKey,
+                        filled = try await FluxClient.generate(
+                            model: fluxModelToUse, canvas: canvas, hole: hole,
+                            original: fillHole == nil ? rect : nil,
+                            prompt: promptText, seed: job.seed, apiKey: fluxKey,
                             isCancelled: { flag.isCancelled },
                             status: { text in
                                 let t = n > 1 ? "Варіант \(i + 1) з \(n) · \(text)" : text
@@ -393,7 +402,7 @@ final class AppModel: ObservableObject {
                     guard let image = filled.makeCGImage() else { continue }
                     let info = GenerationInfo(id: UUID(), date: Date(), width: W, height: H, smart: smart,
                                               style: job.style, seed: job.seed, favorite: false,
-                                              kind: fill ? "fill" : "expand", engine: useFlux ? "flux" : nil)
+                                              kind: fill ? "fill" : "expand", engine: useFlux ? fluxModelToUse.historyTag : nil)
                     if let key { try? HistoryStore.saveImage(image, key: key, id: info.id) }
                     let thumb = ImageFiles.thumbnail(of: image)
                     await model.add(Generation(info: info, thumbnail: thumb), image: image,

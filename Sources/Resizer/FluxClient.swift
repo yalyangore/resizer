@@ -39,57 +39,111 @@ enum Keychain {
     }
 }
 
-/// Black Forest Labs FLUX.1 Fill [pro] (paid, per image).
+/// Which Black Forest Labs model generates the new pixels.
+enum FluxModel: String, CaseIterable, Identifiable {
+    case outpainting, flux2
+
+    var id: String { rawValue }
+    var name: String { self == .outpainting ? "FLUX Outpainting" : "FLUX.2 [pro]" }
+    var shortName: String { self == .outpainting ? "Outpainting" : "FLUX.2" }
+    var help: String {
+        self == .outpainting
+            ? "Спеціальна модель BFL для продовження картинки за її межі. Лише для «Розширити полотно»."
+            : "Найновіша модель BFL для редагування. Вміє і розширювати, і заповнювати довільну область."
+    }
+    /// Stored in the generation history.
+    var historyTag: String { self == .outpainting ? "flux-outpainting" : "flux2" }
+
+    func supports(fill: Bool) -> Bool { self == .flux2 || !fill }
+}
+
+/// Paid generation through api.bfl.ai (per image).
 enum FluxClient {
-    static let endpoint = URL(string: "https://api.bfl.ai/v1/flux-pro-1.0-fill")!
     static let keysPage = URL(string: "https://dashboard.bfl.ai/")!
     /// Approximate price per image, shown in the UI.
     static let approxPricePerImage = 0.05
-    /// Longest side sent to the service.
-    static let maxSide = 1440
-
+    /// Largest canvas sent to the service (pixels).
+    static let maxPixels = 4_000_000
+    static var maxSide: Int { 2048 }
 
     struct Failure: LocalizedError {
         let message: String
         var errorDescription: String? { message }
     }
 
-    /// Fills the `hole` of `canvas` and returns the full-resolution result with
-    /// the original pixels untouched.
-    static func fill(canvas: RGBImage, hole: [Bool], prompt: String, seed: UInt64, apiKey: String?,
-                     isCancelled: @escaping () -> Bool,
-                     status: @escaping (String) -> Void) async throws -> RGBImage {
+    /// Generates the missing area of `canvas` (`hole`) and returns the full-resolution
+    /// canvas with the original pixels untouched.
+    /// - `original`: where the source sits on the canvas (expand mode); nil for an
+    ///   arbitrary mask (fill mode).
+    static func generate(model: FluxModel, canvas: RGBImage, hole: [Bool], original: CGRect?,
+                         prompt: String, seed: UInt64, apiKey: String?,
+                         isCancelled: @escaping () -> Bool,
+                         status: @escaping (String) -> Void) async throws -> RGBImage {
         guard let key = apiKey, !key.isEmpty else {
-            throw Failure(message: "Увійдіть в акаунт FLUX: Resizer → Налаштування (⌘,).")
+            throw Failure(message: "Увійдіть в акаунт FLUX — іконка 👤 внизу панелі.")
         }
-
-        // Size accepted by the model: multiples of 32, longest side <= maxSide.
         let W = canvas.width, H = canvas.height
-        let s = min(1, Double(maxSide) / Double(max(W, H)))
-        let up = max(1, 512 / Double(max(W, H)))   // tiny images: enlarge a bit
-        let scale = s < 1 ? s : min(up, Double(maxSide) / Double(max(W, H)))
-        func round32(_ v: Double) -> Int { max(256, Int((v / 32).rounded()) * 32) }
-        let tw = round32(Double(W) * scale), th = round32(Double(H) * scale)
-        let small = canvas.resized(width: tw, height: th)
-        let smallHole = MaskOps.resample(hole, w: W, h: H, toW: tw, toH: th)
 
-        guard let imagePNG = pngData(rgb: small, hole: smallHole),
-              let maskPNG = pngData(mask: smallHole, w: tw, h: th) else {
-            throw Failure(message: "Не вдалося підготувати зображення для FLUX.")
+        // Working size: <= 4 MP, multiples of 16, at least 256 px a side.
+        let s = min(1, sqrt(Double(maxPixels) / Double(W * H)))
+        func round16(_ v: Double) -> Int { max(256, Int((v / 16).rounded()) * 16) }
+        let tw = round16(Double(W) * s), th = round16(Double(H) * s)
+        let sx = Double(tw) / Double(W), sy = Double(th) / Double(H)
+
+        let endpoint: URL
+        var body: [String: Any]
+        switch model {
+        case .outpainting:
+            guard let rect = original else {
+                throw Failure(message: "FLUX Outpainting працює лише в режимі «Розширити полотно». Для заповнення області оберіть FLUX.2.")
+            }
+            let ow = max(1, Int((rect.width * sx).rounded())), oh = max(1, Int((rect.height * sy).rounded()))
+            let src = Outpainter.crop(canvas, x: Int(rect.minX), y: Int(rect.minY),
+                                      width: Int(rect.width), height: Int(rect.height))
+                .resized(width: ow, height: oh)
+            guard let png = src.makeCGImage().flatMap(encodePNG) else {
+                throw Failure(message: "Не вдалося підготувати зображення для FLUX.")
+            }
+            endpoint = URL(string: "https://api.bfl.ai/v1/flux-tools/outpainting-v1")!
+            body = [
+                "input_image": png.base64EncodedString(),
+                "width": tw,
+                "height": th,
+                "reference_offset_x": min(tw - ow, max(0, Int((rect.minX * sx).rounded()))),
+                "reference_offset_y": min(th - oh, max(0, Int((rect.minY * sy).rounded()))),
+                "prompt": fullPrompt(prompt),
+                "output_format": "png",
+            ]
+        case .flux2:
+            // FLUX.2 edits by instruction: paint the area to generate in a marker colour.
+            var marked = canvas.resized(width: tw, height: th)
+            let smallHole = MaskOps.resample(hole, w: W, h: H, toW: tw, toH: th)
+            for i in 0..<(tw * th) where smallHole[i] {
+                marked.pixels[3 * i] = 255; marked.pixels[3 * i + 1] = 0; marked.pixels[3 * i + 2] = 255
+            }
+            guard let png = marked.makeCGImage().flatMap(encodePNG) else {
+                throw Failure(message: "Не вдалося підготувати зображення для FLUX.")
+            }
+            endpoint = URL(string: "https://api.bfl.ai/v1/flux-2-pro")!
+            body = [
+                "prompt": flux2Prompt(prompt),
+                "input_image": png.base64EncodedString(),
+                "width": tw,
+                "height": th,
+                "seed": Int(seed % 2_147_483_647),
+                "output_format": "png",
+            ]
         }
 
-        var body: [String: Any] = [
-            "image": imagePNG.base64EncodedString(),
-            "mask": maskPNG.base64EncodedString(),
-            "steps": 50,
-            "guidance": 30,
-            "output_format": "png",
-            "safety_tolerance": 2,
-            "prompt_upsampling": false,
-            "seed": Int(seed % 2_147_483_647),
-        ]
-        body["prompt"] = fullPrompt(prompt)
+        let result = try await run(endpoint: endpoint, body: body, key: key, isCancelled: isCancelled, status: status)
+        // Original pixels stay exact; tone along the border is matched.
+        return MaskOps.composite(base: canvas, fill: result, hole: hole)
+    }
 
+    /// Submits a job, polls until it is ready and downloads the image.
+    private static func run(endpoint: URL, body: [String: Any], key: String,
+                            isCancelled: @escaping () -> Bool,
+                            status: @escaping (String) -> Void) async throws -> RGBImage {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -101,12 +155,19 @@ enum FluxClient {
         status("FLUX: надсилаю зображення…")
         let (data, response) = try await URLSession.shared.data(for: request)
         try check(response, data)
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let pollString = json["polling_url"] as? String, let pollURL = URL(string: pollString) else {
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw Failure(message: "FLUX повернув неочікувану відповідь.")
+        }
+        let pollURL: URL
+        if let p = json["polling_url"] as? String, let u = URL(string: p) {
+            pollURL = u
+        } else if let id = json["id"] as? String,
+                  let u = URL(string: "https://api.bfl.ai/v1/get_result?id=\(id)") {
+            pollURL = u
+        } else {
             throw Failure(message: "FLUX повернув неочікувану відповідь.")
         }
 
-        // Poll until ready.
         status("FLUX: генерація…")
         let deadline = Date().addingTimeInterval(300)
         var sampleURL: URL?
@@ -148,7 +209,14 @@ enum FluxClient {
               let result = RGBImage(cgImage: cg, width: cg.width, height: cg.height) else {
             throw Failure(message: "Не вдалося прочитати зображення від FLUX.")
         }
-        return MaskOps.composite(base: canvas, fill: result, hole: hole)
+        return result
+    }
+
+    static func flux2Prompt(_ user: String) -> String {
+        var p = "Replace every solid magenta (#FF00FF) area with a seamless, natural continuation of the surrounding picture: same scene, objects, colors, lighting and art style. Keep all other pixels exactly as they are. No magenta may remain. No text, no letters, no captions, no logos, no watermark, no borders."
+        let t = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty && !containsNonLatinLetters(t) { p = "In the magenta area add: \(t). " + p }
+        return p
     }
 
     /// Always tells FLUX to continue the existing picture; FLUX only understands
@@ -180,28 +248,7 @@ enum FluxClient {
         }
     }
 
-    private static func pngData(rgb: RGBImage, hole: [Bool]) -> Data? {
-        var img = rgb
-        for i in 0..<(img.width * img.height) where hole[i] {
-            img.pixels[3 * i] = 0; img.pixels[3 * i + 1] = 0; img.pixels[3 * i + 2] = 0
-        }
-        guard let cg = img.makeCGImage() else { return nil }
-        return encodePNG(cg)
-    }
-
-    /// White = area to fill.
-    private static func pngData(mask: [Bool], w: Int, h: Int) -> Data? {
-        let bytes = mask.map { $0 ? UInt8(255) : 0 }
-        guard let provider = CGDataProvider(data: Data(bytes) as CFData),
-              let cg = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: w,
-                               space: CGColorSpaceCreateDeviceGray(),
-                               bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
-                               provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
-        else { return nil }
-        return encodePNG(cg)
-    }
-
-    private static func encodePNG(_ image: CGImage) -> Data? {
+    static func encodePNG(_ image: CGImage) -> Data? {
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else { return nil }
         CGImageDestinationAddImage(dest, image, nil)

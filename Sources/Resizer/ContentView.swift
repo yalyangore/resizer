@@ -122,6 +122,23 @@ private struct Sidebar: View {
                         }
                         .labelsHidden()
                         if model.engine == .flux {
+                            Picker("Модель", selection: $model.fluxModel) {
+                                ForEach(FluxModel.allCases) { m in
+                                    Text(m.shortName).tag(m)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .help(FluxModel.allCases.map { "\($0.name): \($0.help)" }.joined(separator: "\n"))
+                            if model.effectiveFluxModel != model.fluxModel {
+                                Text("Outpainting лише розширює полотно — для заповнення області буде використано FLUX.2.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else {
+                                Text(model.fluxModel.help)
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                             TextField("Що має з'явитися — англійською (необов'язково)", text: $model.prompt, axis: .vertical)
                                 .lineLimit(1...3)
                                 .textFieldStyle(.roundedBorder)
@@ -492,7 +509,7 @@ private struct GenerationTile: View {
                 .buttonStyle(.plain)
                 .help("Найкращий")
             }
-            Text(generation.info.isFlux ? "FLUX" : generation.info.style.name + (generation.info.smart ? "" : " · клас."))
+            Text(generation.info.isFlux ? generation.info.engineName : generation.info.style.name + (generation.info.smart ? "" : " · клас."))
                 .font(.caption2)
                 .foregroundStyle(selected ? .primary : .secondary)
                 .lineLimit(1)
@@ -706,7 +723,7 @@ private struct AccountPopover: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Акаунт FLUX Fill").font(.headline)
+            Text("Акаунт FLUX").font(.headline)
             if accounts.accounts.isEmpty {
                 Text("Увійдіть своїм ключем API, щоб генерувати через FLUX (платно, з вашого балансу BFL).")
                     .font(.callout).foregroundStyle(.secondary)
@@ -838,7 +855,7 @@ struct SettingsView: View {
         Form {
             Section {
                 if accounts.accounts.isEmpty {
-                    Text("Немає акаунтів. Увійдіть, щоб генерувати через FLUX Fill.")
+                    Text("Немає акаунтів. Увійдіть, щоб генерувати через FLUX.")
                         .foregroundStyle(.secondary)
                 }
                 ForEach(accounts.accounts) { acc in
@@ -881,9 +898,9 @@ struct SettingsView: View {
                     Link("Кабінет BFL", destination: FluxClient.keysPage)
                 }
             } header: {
-                Text("Акаунти FLUX Fill (Black Forest Labs)")
+                Text("Акаунти FLUX (Black Forest Labs)")
             } footer: {
-                Text("Платна генерація: ≈ $\(String(format: "%.2f", FluxClient.approxPricePerImage)) за зображення з балансу вибраного акаунта. Ключі зберігаються в Keychain цього Mac; «Вийти» видаляє ключ. Зображення й маска надсилаються на api.bfl.ai лише коли обрано «FLUX Fill» і натиснуто «Домалювати».")
+                Text("Платна генерація: ≈ $\(String(format: "%.2f", FluxClient.approxPricePerImage)) за зображення з балансу вибраного акаунта. Ключі зберігаються в Keychain цього Mac; «Вийти» видаляє ключ. Зображення надсилаються на api.bfl.ai лише коли обрано «FLUX (платно)» і натиснуто «Домалювати».")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

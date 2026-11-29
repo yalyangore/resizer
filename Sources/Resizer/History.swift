@@ -58,8 +58,15 @@ struct GenerationInfo: Codable, Identifiable, Equatable {
 
     var isFill: Bool { kind == "fill" }
     var title: String { "\(width) × \(height)" }
-    var isFlux: Bool { engine == "flux" }
-    var engineName: String { isFlux ? "FLUX" : (smart ? "Розумний" : "Класичний") }
+    var isFlux: Bool { engine?.hasPrefix("flux") == true }
+    var engineName: String {
+        switch engine {
+        case "flux-outpainting": return "FLUX Outpainting"
+        case "flux2": return "FLUX.2"
+        case "flux": return "FLUX.1 Fill"
+        default: return smart ? "Розумний" : "Класичний"
+        }
+    }
     var subtitle: String { "\(isFill ? "Заповнення" : "Розширення") · \(engineName)\(isFlux ? "" : " · " + style.name)" }
 }
 

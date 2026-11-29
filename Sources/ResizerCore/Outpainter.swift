@@ -151,7 +151,7 @@ public enum Outpainter {
         return result
     }
 
-    static func crop(_ img: RGBImage, x: Int, y: Int, width: Int, height: Int) -> RGBImage {
+    public static func crop(_ img: RGBImage, x: Int, y: Int, width: Int, height: Int) -> RGBImage {
         var out = [Float](repeating: 0, count: width * height * 3)
         for r in 0..<height {
             let s = ((y + r) * img.width + x) * 3
