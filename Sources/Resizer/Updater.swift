@@ -55,21 +55,11 @@ final class Updater: ObservableObject {
     func check() {
         guard !isBusy else { return }
         state = .checking
-        let url = URL(string: "https://api.github.com/repos/\(repository)/releases/latest")!
-        var request = URLRequest(url: url)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("Resizer-Updater", forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 30
+        let repo = repository
         let current = currentVersion
         Task {
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
-                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-                if code == 404 {
-                    throw UpdateError("Релізів не знайдено. Оновлення працюють лише з опублікованими релізами в публічному репозиторії \(self.repository).")
-                }
-                guard code == 200 else { throw UpdateError("GitHub відповів кодом \(code).") }
-                let release = try Self.parse(data)
+                let release = try await Self.fetchLatest(repository: repo)
                 self.latest = release
                 if Self.isNewer(release.version, than: current) {
                     self.state = .available(version: release.version, notes: release.notes)
@@ -80,6 +70,63 @@ final class Updater: ObservableObject {
                 self.state = .failed(error.localizedDescription)
             }
         }
+    }
+
+    /// Latest release via the GitHub API; if the API refuses (rate limit for
+    /// unauthenticated requests is 60/hour per IP, answered with 403/429), falls
+    /// back to the github.com "releases/latest" redirect, which has no such limit.
+    nonisolated static func fetchLatest(repository: String) async throws -> Release {
+        let api = URL(string: "https://api.github.com/repos/\(repository)/releases/latest")!
+        var request = URLRequest(url: api)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("Resizer-Updater", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 30
+        var apiProblem = ""
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 200, let release = try? parse(data) { return release }
+            apiProblem = "API: \(code)"
+        } catch {
+            apiProblem = error.localizedDescription
+        }
+        do {
+            return try await fetchLatestViaRedirect(repository: repository)
+        } catch let e as UpdateError {
+            throw e
+        } catch {
+            throw UpdateError("Не вдалося перевірити оновлення (\(apiProblem); \(error.localizedDescription)).")
+        }
+    }
+
+    /// github.com/<repo>/releases/latest redirects to .../releases/tag/vX.Y.Z;
+    /// the DMG follows the build's naming: Resizer-X.Y.Z.dmg.
+    nonisolated static func fetchLatestViaRedirect(repository: String) async throws -> Release {
+        let url = URL(string: "https://github.com/\(repository)/releases/latest")!
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        request.setValue("Resizer-Updater", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 30
+        let (_, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, let final = http.url else {
+            throw UpdateError("GitHub не відповів.")
+        }
+        if http.statusCode == 404 {
+            throw UpdateError("Релізів не знайдено в репозиторії \(repository) (він має бути публічним).")
+        }
+        guard (200..<400).contains(http.statusCode) else {
+            throw UpdateError("GitHub відповів кодом \(http.statusCode). Спробуйте пізніше.")
+        }
+        let parts = final.path.split(separator: "/")
+        guard let tagIndex = parts.firstIndex(of: "tag"), tagIndex + 1 < parts.count else {
+            throw UpdateError("Релізів не знайдено в репозиторії \(repository).")
+        }
+        let tag = String(parts[tagIndex + 1]).removingPercentEncoding ?? String(parts[tagIndex + 1])
+        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        guard let dmg = URL(string: "https://github.com/\(repository)/releases/download/\(tag)/Resizer-\(version).dmg") else {
+            throw UpdateError("Некоректна назва релізу: \(tag).")
+        }
+        return Release(version: version, notes: "", dmgURL: dmg)
     }
 
     nonisolated static func parse(_ data: Data) throws -> Release {
