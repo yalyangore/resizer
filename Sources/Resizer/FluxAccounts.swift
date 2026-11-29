@@ -29,7 +29,7 @@ final class FluxAccounts: ObservableObject {
     private static let activeKey = "fluxActiveAccount"
     private static let legacyKeychainAccount = "bfl-api-key"
 
-    static let creditsURL = URL(string: "https://api.bfl.ai/v1/credits")!
+    nonisolated static let creditsURL = URL(string: "https://api.bfl.ai/v1/credits")!
 
     var active: FluxAccount? { accounts.first { $0.id == activeID } }
     var activeKey: String? { active.flatMap { Keychain.get($0.keychainAccount) } }
