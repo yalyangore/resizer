@@ -55,7 +55,9 @@ STAGING="$OUT/dmg"
 mkdir -p "$STAGING"
 cp -R "$APP" "$STAGING/"
 ln -s /Applications "$STAGING/Applications"
-hdiutil create -volname "$APP_NAME" -srcfolder "$STAGING" -ov -format UDZO "$DMG"
+# hdiutil's automatic sizing is too tight for the model; size the image explicitly.
+SIZE_MB=$(( $(du -sm "$STAGING" | cut -f1) * 12 / 10 + 20 ))
+hdiutil create -volname "$APP_NAME" -srcfolder "$STAGING" -fs HFS+ -size "${SIZE_MB}m" -ov -format UDZO "$DMG"
 rm -rf "$STAGING"
 hdiutil verify "$DMG"
 
