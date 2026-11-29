@@ -130,7 +130,7 @@ private struct Sidebar: View {
                             Text("≈ $\(String(format: "%.2f", cost)) за \(model.variantCount) зобр. Запити йдуть на api.bfl.ai, оплата з вашого рахунку BFL.")
                                 .font(.caption).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            FluxAccountMenu()
+                            FluxAccountHint()
                         }
                     }
 
@@ -198,8 +198,9 @@ private struct Sidebar: View {
             .frame(width: Sidebar.width, alignment: .leading)
         }
         .safeAreaInset(edge: .bottom) {
-            UpdatePanel()
-                .padding(12)
+            BottomBar()
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
                 .background(.bar)
         }
     }
@@ -515,54 +516,118 @@ struct Checkerboard: View {
     }
 }
 
-// MARK: - Updates
+// MARK: - Bottom bar (update + account icons)
 
-struct UpdatePanel: View {
+struct BottomBar: View {
     @EnvironmentObject var updater: Updater
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        HStack(spacing: 10) {
+            UpdateIconButton()
+            AccountIconButton()
+            Spacer()
+            Text("v\(updater.currentVersion)")
+                .font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
+        }
+    }
+}
+
+/// Round icon button used in the bottom bar.
+private struct RoundIcon<Content: View>: View {
+    var highlighted = false
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        ZStack {
+            Circle().fill(highlighted ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.15))
+            content
+        }
+        .frame(width: 30, height: 30)
+        .contentShape(Circle())
+    }
+}
+
+private struct Badge: View {
+    var body: some View {
+        Circle().fill(Color.red).frame(width: 9, height: 9)
+            .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
+    }
+}
+
+struct UpdateIconButton: View {
+    @EnvironmentObject var updater: Updater
+    @State private var showPopover = false
+
+    private var hasUpdate: Bool {
+        if case .available = updater.state { return true }
+        return false
+    }
+
+    var body: some View {
+        Button {
+            showPopover = true
             switch updater.state {
-            case .idle, .upToDate, .failed:
-                Button {
-                    updater.check()
-                } label: {
-                    Label("Перевірити оновлення", systemImage: "arrow.triangle.2.circlepath")
-                        .frame(maxWidth: .infinity)
+            case .idle, .upToDate, .failed: updater.check()
+            default: break
+            }
+        } label: {
+            RoundIcon(highlighted: hasUpdate) {
+                switch updater.state {
+                case .checking, .installing:
+                    ProgressView().controlSize(.small)
+                case .downloading(let p):
+                    ZStack {
+                        Circle().stroke(Color.secondary.opacity(0.3), lineWidth: 2.5)
+                        Circle().trim(from: 0, to: p)
+                            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                    }
+                    .padding(6)
+                default:
+                    Image(systemName: hasUpdate ? "arrow.down" : "arrow.triangle.2.circlepath")
+                        .font(.system(size: 13, weight: .semibold))
                 }
-                if updater.state == .upToDate {
-                    Text("У вас остання версія (\(updater.currentVersion)).")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                if let message = updater.failureMessage {
-                    Text(message).font(.caption).foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            case .checking:
-                ProgressView { Text("Перевіряю оновлення…").font(.caption) }
-                    .progressViewStyle(.linear)
+            }
+            .overlay(alignment: .topTrailing) { if hasUpdate { Badge() } }
+        }
+        .buttonStyle(.plain)
+        .help(hasUpdate ? "Доступне оновлення" : "Перевірити оновлення")
+        .popover(isPresented: $showPopover, arrowEdge: .top) {
+            UpdatePopover().environmentObject(updater).padding(14).frame(width: 260)
+        }
+    }
+}
+
+private struct UpdatePopover: View {
+    @EnvironmentObject var updater: Updater
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Оновлення").font(.headline)
+            switch updater.state {
+            case .idle, .checking:
+                HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Перевіряю…") }
+            case .upToDate:
+                Label("У вас остання версія (\(updater.currentVersion)).", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            case .failed(let message):
+                Text(message).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                Button("Спробувати ще раз") { updater.check() }
             case .available(let version, _):
-                Text("Доступна версія \(version) (у вас \(updater.currentVersion))")
-                    .font(.callout)
+                Text("Доступна версія \(version) (у вас \(updater.currentVersion)).")
                 Button {
                     updater.downloadAndInstall()
                 } label: {
-                    Label("Оновити й перезапустити", systemImage: "arrow.down.circle")
-                        .frame(maxWidth: .infinity)
+                    Label("Оновити й перезапустити", systemImage: "arrow.down.circle").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
             case .downloading(let p):
-                ProgressView(value: p) { Text("Завантажую оновлення… \(Int(p * 100))%").font(.caption).monospacedDigit() }
+                ProgressView(value: p) { Text("Завантажую… \(Int(p * 100))%").monospacedDigit() }
                 Button("Скасувати") { updater.cancelDownload() }
-                    .controlSize(.small)
             case .installing:
-                ProgressView { Text("Встановлюю й перезапускаю…").font(.caption) }
-                    .progressViewStyle(.linear)
+                HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Встановлюю й перезапускаю…") }
             }
-            Text("Версія \(updater.currentVersion)")
-                .font(.caption2).foregroundStyle(.tertiary)
         }
-        .controlSize(.regular)
     }
 }
 
@@ -573,47 +638,115 @@ func openSettingsWindow() {
     NSApp.activate(ignoringOtherApps: true)
 }
 
-/// Compact account switcher shown under the engine picker.
-struct FluxAccountMenu: View {
+/// Shown under the engine picker: who pays, or a hint to sign in.
+struct FluxAccountHint: View {
     @EnvironmentObject var accounts: FluxAccounts
+
+    var body: some View {
+        if let active = accounts.active {
+            Label {
+                Text(active.name) + Text(accounts.creditsText(active.id).map { " · " + $0 } ?? "").foregroundColor(.secondary)
+            } icon: {
+                Image(systemName: "person.crop.circle.fill")
+            }
+            .font(.caption)
+            .lineLimit(1)
+        } else {
+            Label("Увійдіть в акаунт FLUX — іконка 👤 внизу панелі", systemImage: "exclamationmark.circle")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+struct AccountIconButton: View {
+    @EnvironmentObject var accounts: FluxAccounts
+    @State private var showPopover = false
     @State private var showSignIn = false
 
     var body: some View {
-        HStack {
-            if let active = accounts.active {
-                Menu {
-                    ForEach(accounts.accounts) { acc in
-                        Button {
-                            accounts.activeID = acc.id
-                        } label: {
-                            if acc.id == accounts.activeID {
-                                Label(acc.name, systemImage: "checkmark")
-                            } else {
-                                Text(acc.name)
-                            }
-                        }
-                    }
-                    Divider()
-                    Button("Увійти в інший акаунт…") { showSignIn = true }
-                    Button("Керувати акаунтами…") { openSettingsWindow() }
-                } label: {
-                    Label(active.name, systemImage: "person.crop.circle")
-                }
-                .fixedSize()
-                if let c = accounts.creditsText(active.id) {
-                    Text(c).font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                }
-            } else {
-                Button {
-                    showSignIn = true
-                } label: {
-                    Label("Увійти в акаунт FLUX…", systemImage: "person.crop.circle.badge.plus")
-                }
+        Button {
+            showPopover = true
+            accounts.refreshCredits()
+        } label: {
+            RoundIcon(highlighted: accounts.active != nil) {
+                Image(systemName: accounts.active != nil ? "person.crop.circle.fill" : "person.crop.circle.badge.plus")
+                    .font(.system(size: 15))
             }
         }
+        .buttonStyle(.plain)
+        .help(accounts.active.map { "Акаунт FLUX: \($0.name)" } ?? "Увійти в акаунт FLUX")
+        .popover(isPresented: $showPopover, arrowEdge: .top) {
+            AccountPopover(signIn: {
+                showPopover = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { showSignIn = true }
+            }, close: { showPopover = false })
+            .environmentObject(accounts)
+            .padding(14)
+            .frame(width: 280)
+        }
         .sheet(isPresented: $showSignIn) {
-            FluxSignInSheet()
-                .environmentObject(accounts)
+            FluxSignInSheet().environmentObject(accounts)
+        }
+    }
+}
+
+private struct AccountPopover: View {
+    @EnvironmentObject var accounts: FluxAccounts
+    let signIn: () -> Void
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Акаунт FLUX Fill").font(.headline)
+            if accounts.accounts.isEmpty {
+                Text("Увійдіть своїм ключем API, щоб генерувати через FLUX (платно, з вашого балансу BFL).")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(accounts.accounts) { acc in
+                Button {
+                    accounts.activeID = acc.id
+                } label: {
+                    HStack {
+                        Image(systemName: acc.id == accounts.activeID ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(acc.id == accounts.activeID ? Color.accentColor : Color.secondary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(acc.name)
+                            if let c = accounts.creditsText(acc.id) {
+                                Text(c).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            Divider()
+            Button(action: signIn) {
+                Label(accounts.accounts.isEmpty ? "Увійти…" : "Увійти в інший акаунт…", systemImage: "person.crop.circle.badge.plus")
+            }
+            .buttonStyle(.link)
+            if !accounts.accounts.isEmpty {
+                Button {
+                    close()
+                    openSettingsWindow()
+                } label: {
+                    Label("Керувати акаунтами…", systemImage: "gearshape")
+                }
+                .buttonStyle(.link)
+                if let active = accounts.active {
+                    Button(role: .destructive) {
+                        accounts.signOut(active.id)
+                    } label: {
+                        Label("Вийти з «\(active.name)»", systemImage: "rectangle.portrait.and.arrow.right")
+                    }
+                    .buttonStyle(.link)
+                    .foregroundStyle(.red)
+                }
+            }
         }
     }
 }
