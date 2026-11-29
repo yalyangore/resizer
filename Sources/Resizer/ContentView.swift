@@ -1063,7 +1063,7 @@ struct SettingsView: View {
                 confirmSignOut = nil
             }
         } message: {
-            Text("Ключ буде видалено з Keychain. Сам акаунт на bfl.ai не зміниться.")
+            Text("Ключ буде видалено з цього Mac. Сам акаунт на bfl.ai не зміниться.")
         }
     }
 }
