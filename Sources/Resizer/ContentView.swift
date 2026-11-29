@@ -121,14 +121,7 @@ private struct Sidebar: View {
                             Text("≈ $\(String(format: "%.2f", cost)) за \(model.variantCount) зобр. Запити йдуть на api.bfl.ai, оплата з вашого рахунку BFL.")
                                 .font(.caption).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            if !model.fluxReady {
-                                Button {
-                                    NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-                                    NSApp.activate(ignoringOtherApps: true)
-                                } label: {
-                                    Label("Додати ключ FLUX API…", systemImage: "key")
-                                }
-                            }
+                            FluxAccountMenu()
                         }
                     }
 
@@ -552,55 +545,202 @@ struct UpdatePanel: View {
     }
 }
 
+// MARK: - FLUX accounts
+
+func openSettingsWindow() {
+    NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+    NSApp.activate(ignoringOtherApps: true)
+}
+
+/// Compact account switcher shown under the engine picker.
+struct FluxAccountMenu: View {
+    @EnvironmentObject var accounts: FluxAccounts
+    @State private var showSignIn = false
+
+    var body: some View {
+        HStack {
+            if let active = accounts.active {
+                Menu {
+                    ForEach(accounts.accounts) { acc in
+                        Button {
+                            accounts.activeID = acc.id
+                        } label: {
+                            if acc.id == accounts.activeID {
+                                Label(acc.name, systemImage: "checkmark")
+                            } else {
+                                Text(acc.name)
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("Увійти в інший акаунт…") { showSignIn = true }
+                    Button("Керувати акаунтами…") { openSettingsWindow() }
+                } label: {
+                    Label(active.name, systemImage: "person.crop.circle")
+                }
+                .fixedSize()
+                if let c = accounts.creditsText(active.id) {
+                    Text(c).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                }
+            } else {
+                Button {
+                    showSignIn = true
+                } label: {
+                    Label("Увійти в акаунт FLUX…", systemImage: "person.crop.circle.badge.plus")
+                }
+            }
+        }
+        .sheet(isPresented: $showSignIn) {
+            FluxSignInSheet()
+                .environmentObject(accounts)
+        }
+    }
+}
+
+/// "Sign in": name + personal API key, verified against the service.
+struct FluxSignInSheet: View {
+    @EnvironmentObject var accounts: FluxAccounts
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var key = ""
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Вхід в акаунт FLUX").font(.title2.bold())
+            Text("Кожен користувач входить своїм ключем API з кабінету Black Forest Labs. Генерації оплачуються з балансу того акаунта, який зараз вибраний.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Ім'я (як показувати в Resizer)").font(.caption).foregroundStyle(.secondary)
+                TextField("Напр. Оля", text: $name).textFieldStyle(.roundedBorder)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Ключ API").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Link("Де взяти ключ?", destination: FluxClient.keysPage).font(.caption)
+                }
+                SecureField("bfl_…", text: $key).textFieldStyle(.roundedBorder)
+            }
+            if let error {
+                Text(error).foregroundStyle(.red).font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                Button("Скасувати") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button {
+                    signIn()
+                } label: {
+                    if busy { ProgressView().controlSize(.small) } else { Text("Увійти") }
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+                .disabled(busy || key.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+    }
+
+    private func signIn() {
+        busy = true
+        error = nil
+        Task {
+            do {
+                let warning = try await accounts.signIn(name: name, key: key)
+                busy = false
+                if let warning {
+                    error = warning
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                }
+                dismiss()
+            } catch {
+                busy = false
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
 // MARK: - Settings
 
 struct SettingsView: View {
-    @EnvironmentObject var model: AppModel
-    @State private var key = ""
-    @State private var saved = false
+    @EnvironmentObject var accounts: FluxAccounts
+    @State private var showSignIn = false
+    @State private var confirmSignOut: FluxAccount?
 
     var body: some View {
         Form {
             Section {
-                SecureField("Ключ API", text: $key)
-                    .onSubmit(save)
-                HStack {
-                    Button("Зберегти", action: save)
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(key.trimmingCharacters(in: .whitespaces).isEmpty)
-                    if model.fluxReady {
-                        Button("Видалити ключ", role: .destructive) {
-                            model.setFluxKey("")
-                            key = ""
-                            saved = false
+                if accounts.accounts.isEmpty {
+                    Text("Немає акаунтів. Увійдіть, щоб генерувати через FLUX Fill.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(accounts.accounts) { acc in
+                    HStack(spacing: 10) {
+                        Image(systemName: acc.id == accounts.activeID ? "largecircle.fill.circle" : "circle")
+                            .foregroundStyle(acc.id == accounts.activeID ? Color.accentColor : Color.secondary)
+                            .onTapGesture { accounts.activeID = acc.id }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(acc.name)
+                            if let c = accounts.creditsText(acc.id) {
+                                Text("Баланс: \(c)").font(.caption).foregroundStyle(.secondary)
+                            } else if let e = accounts.creditsError[acc.id] {
+                                Text("Баланс недоступний: \(e)").font(.caption).foregroundStyle(.orange)
+                            }
                         }
+                        Spacer()
+                        if acc.id != accounts.activeID {
+                            Button("Вибрати") { accounts.activeID = acc.id }
+                                .controlSize(.small)
+                        } else {
+                            Button {
+                                accounts.refreshCredits()
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .controlSize(.small)
+                            .help("Оновити баланс")
+                        }
+                        Button("Вийти", role: .destructive) { confirmSignOut = acc }
+                            .controlSize(.small)
+                    }
+                }
+                HStack {
+                    Button {
+                        showSignIn = true
+                    } label: {
+                        Label("Увійти в акаунт…", systemImage: "person.crop.circle.badge.plus")
                     }
                     Spacer()
-                    Link("Отримати ключ", destination: FluxClient.keysPage)
-                }
-                if model.fluxReady {
-                    Label(saved ? "Ключ збережено в Keychain" : "Ключ задано (зберігається в Keychain)",
-                          systemImage: "checkmark.seal.fill")
-                        .foregroundStyle(.green)
+                    Link("Кабінет BFL", destination: FluxClient.keysPage)
                 }
             } header: {
-                Text("FLUX Fill (Black Forest Labs)")
+                Text("Акаунти FLUX Fill (Black Forest Labs)")
             } footer: {
-                Text("Платна генерація: ≈ $\(String(format: "%.2f", FluxClient.approxPricePerImage)) за зображення, списується з вашого рахунку на bfl.ai. Зображення й маска надсилаються на api.bfl.ai лише коли обрано «FLUX Fill» і натиснуто «Домалювати». Сервіс працює з копією до \(FluxClient.maxSide) px, а Resizer вставляє результат у ваш оригінал у повній роздільності.")
+                Text("Платна генерація: ≈ $\(String(format: "%.2f", FluxClient.approxPricePerImage)) за зображення з балансу вибраного акаунта. Ключі зберігаються в Keychain цього Mac; «Вийти» видаляє ключ. Зображення й маска надсилаються на api.bfl.ai лише коли обрано «FLUX Fill» і натиснуто «Домалювати».")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-        .frame(width: 480)
+        .frame(width: 520)
         .padding(.vertical, 8)
-    }
-
-    private func save() {
-        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !k.isEmpty else { return }
-        model.setFluxKey(k)
-        key = ""
-        saved = true
+        .sheet(isPresented: $showSignIn) {
+            FluxSignInSheet().environmentObject(accounts)
+        }
+        .confirmationDialog("Вийти з акаунта «\(confirmSignOut?.name ?? "")»?",
+                            isPresented: Binding(get: { confirmSignOut != nil }, set: { if !$0 { confirmSignOut = nil } })) {
+            Button("Вийти й видалити ключ", role: .destructive) {
+                if let acc = confirmSignOut { accounts.signOut(acc.id) }
+                confirmSignOut = nil
+            }
+        } message: {
+            Text("Ключ буде видалено з Keychain. Сам акаунт на bfl.ai не зміниться.")
+        }
     }
 }

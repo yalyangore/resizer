@@ -1,0 +1,171 @@
+import Foundation
+
+/// A FLUX (Black Forest Labs) account signed in on this Mac. The API key lives
+/// in the Keychain; only the name and id are stored in UserDefaults.
+struct FluxAccount: Codable, Identifiable, Equatable {
+    let id: UUID
+    var name: String
+    let added: Date
+    var keychainAccount: String { "bfl-key-\(id.uuidString)" }
+}
+
+/// Several people can sign in with their own FLUX API keys and switch between them.
+@MainActor
+final class FluxAccounts: ObservableObject {
+    static let shared = FluxAccounts()
+
+    @Published private(set) var accounts: [FluxAccount] = []
+    @Published var activeID: UUID? {
+        didSet {
+            UserDefaults.standard.set(activeID?.uuidString, forKey: Self.activeKey)
+            if activeID != oldValue { refreshCredits() }
+        }
+    }
+    /// Balance per account, as reported by the service (nil = unknown).
+    @Published private(set) var credits: [UUID: Double] = [:]
+    @Published private(set) var creditsError: [UUID: String] = [:]
+
+    private static let listKey = "fluxAccounts"
+    private static let activeKey = "fluxActiveAccount"
+    private static let legacyKeychainAccount = "bfl-api-key"
+
+    static let creditsURL = URL(string: "https://api.bfl.ai/v1/credits")!
+
+    var active: FluxAccount? { accounts.first { $0.id == activeID } }
+    var activeKey: String? { active.flatMap { Keychain.get($0.keychainAccount) } }
+    var isSignedIn: Bool { !(activeKey ?? "").isEmpty }
+
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: Self.listKey),
+           let list = try? JSONDecoder().decode([FluxAccount].self, from: data) {
+            accounts = list.filter { Keychain.get($0.keychainAccount) != nil }
+        }
+        // Key saved by version 1.2.0 (single key) becomes the first account.
+        if let legacy = Keychain.get(Self.legacyKeychainAccount), !legacy.isEmpty {
+            let acc = FluxAccount(id: UUID(), name: "Мій акаунт", added: Date())
+            if Keychain.set(legacy, account: acc.keychainAccount) {
+                accounts.append(acc)
+                Keychain.set(nil, account: Self.legacyKeychainAccount)
+            }
+        }
+        let saved = UserDefaults.standard.string(forKey: Self.activeKey).flatMap(UUID.init(uuidString:))
+        activeID = accounts.contains { $0.id == saved } ? saved : accounts.first?.id
+        persist()
+        refreshCredits()
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(accounts) {
+            UserDefaults.standard.set(data, forKey: Self.listKey)
+        }
+    }
+
+    // MARK: Sign in / out
+
+    enum SignInError: LocalizedError {
+        case emptyKey, rejected, keychain
+        var errorDescription: String? {
+            switch self {
+            case .emptyKey: return "Вставте ключ API."
+            case .rejected: return "BFL не прийняв цей ключ. Перевірте, що скопіювали його повністю."
+            case .keychain: return "Не вдалося зберегти ключ у Keychain."
+            }
+        }
+    }
+
+    /// Verifies the key with the service, then stores it and makes it active.
+    /// Returns a warning when the key could not be verified (offline, etc.).
+    func signIn(name: String, key rawKey: String) async throws -> String? {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { throw SignInError.emptyKey }
+        var warning: String?
+        var balance: Double?
+        switch await Self.fetchCredits(key: key) {
+        case .success(let c): balance = c
+        case .failure(let e):
+            if case .rejected = e { throw SignInError.rejected }
+            warning = "Ключ збережено, але перевірити його не вдалося: \(e.localizedDescription)"
+        }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let account = FluxAccount(id: UUID(),
+                                  name: trimmedName.isEmpty ? "Акаунт \(accounts.count + 1)" : trimmedName,
+                                  added: Date())
+        guard Keychain.set(key, account: account.keychainAccount) else { throw SignInError.keychain }
+        accounts.append(account)
+        persist()
+        if let balance { credits[account.id] = balance }
+        activeID = account.id
+        return warning
+    }
+
+    /// Signs out: forgets the account and deletes its key from the Keychain.
+    func signOut(_ id: UUID) {
+        guard let acc = accounts.first(where: { $0.id == id }) else { return }
+        Keychain.set(nil, account: acc.keychainAccount)
+        accounts.removeAll { $0.id == id }
+        credits[id] = nil
+        creditsError[id] = nil
+        persist()
+        if activeID == id { activeID = accounts.first?.id }
+    }
+
+    func rename(_ id: UUID, to name: String) {
+        guard let i = accounts.firstIndex(where: { $0.id == id }) else { return }
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !n.isEmpty else { return }
+        accounts[i].name = n
+        persist()
+    }
+
+    // MARK: Credits
+
+    func refreshCredits() {
+        guard let acc = active, let key = Keychain.get(acc.keychainAccount) else { return }
+        let id = acc.id
+        Task {
+            switch await Self.fetchCredits(key: key) {
+            case .success(let c):
+                self.credits[id] = c
+                self.creditsError[id] = nil
+            case .failure(let e):
+                self.creditsError[id] = e.localizedDescription
+            }
+        }
+    }
+
+    enum CreditsError: LocalizedError {
+        case rejected, http(Int), network(String), format
+        var errorDescription: String? {
+            switch self {
+            case .rejected: return "ключ недійсний"
+            case .http(let c): return "сервер відповів кодом \(c)"
+            case .network(let m): return m
+            case .format: return "неочікувана відповідь сервера"
+            }
+        }
+    }
+
+    nonisolated static func fetchCredits(key: String) async -> Result<Double, CreditsError> {
+        var req = URLRequest(url: creditsURL)
+        req.setValue(key, forHTTPHeaderField: "x-key")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.timeoutInterval = 20
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 401 || code == 403 { return .failure(.rejected) }
+            guard code == 200 else { return .failure(.http(code)) }
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return .failure(.format) }
+            if let d = json["credits"] as? Double { return .success(d) }
+            if let n = json["credits"] as? NSNumber { return .success(n.doubleValue) }
+            return .failure(.format)
+        } catch {
+            return .failure(.network(error.localizedDescription))
+        }
+    }
+
+    func creditsText(_ id: UUID) -> String? {
+        guard let c = credits[id] else { return nil }
+        return c == c.rounded() ? "\(Int(c)) кредитів" : String(format: "%.1f кредитів", c)
+    }
+}

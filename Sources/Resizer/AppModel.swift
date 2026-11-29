@@ -84,13 +84,7 @@ final class AppModel: ObservableObject {
     }
     /// Optional description of what should appear (FLUX only).
     @Published var prompt: String = ""
-    /// Bumped when the API key changes so views refresh.
-    @Published private(set) var keyVersion = 0
-    var fluxReady: Bool { _ = keyVersion; return FluxClient.hasKey }
-    func setFluxKey(_ key: String) {
-        Keychain.set(key.trimmingCharacters(in: .whitespacesAndNewlines), account: FluxClient.keychainAccount)
-        keyVersion += 1
-    }
+    var fluxReady: Bool { FluxAccounts.shared.isSignedIn }
 
     /// How many variants one click produces.
     @Published var variantCount: Int = 3
@@ -292,10 +286,12 @@ final class AppModel: ObservableObject {
     func run(count: Int? = nil) {
         guard canRun, let source else { return }
         if engine == .flux && !fluxReady {
-            errorMessage = "Щоб генерувати через FLUX, додайте ключ API: Resizer → Налаштування (⌘,)."
+            errorMessage = "Щоб генерувати через FLUX, увійдіть в акаунт: кнопка «Увійти в акаунт FLUX…» або Resizer → Налаштування (⌘,)."
             return
         }
         let useFlux = engine == .flux
+        let fluxKey = FluxAccounts.shared.activeKey
+        let fluxAccountID = FluxAccounts.shared.activeID
         let promptText = prompt
         let fill = mode == .fill
         let fillHole: [Bool]? = fill ? mask.hole : nil
@@ -375,7 +371,7 @@ final class AppModel: ObservableObject {
                         }
                         await model.updateProgress(Double(i) / Double(n), flag: flag)
                         filled = try await FluxClient.fill(
-                            canvas: canvas, hole: hole, prompt: promptText, seed: job.seed,
+                            canvas: canvas, hole: hole, prompt: promptText, seed: job.seed, apiKey: fluxKey,
                             isCancelled: { flag.isCancelled },
                             status: { text in
                                 let t = n > 1 ? "Варіант \(i + 1) з \(n) · \(text)" : text
@@ -404,6 +400,9 @@ final class AppModel: ObservableObject {
                 }
             } catch {
                 failure = error
+            }
+            if useFlux, fluxAccountID != nil {
+                await MainActor.run { FluxAccounts.shared.refreshCredits() }
             }
             await model.finish(failure, flag: flag)
         }

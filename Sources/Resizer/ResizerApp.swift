@@ -16,6 +16,7 @@ struct ResizerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var model = AppModel()
     @StateObject private var updater = Updater()
+    @StateObject private var accounts = FluxAccounts.shared
 
     init() {
         // Headless self-test used by CI: `Resizer --self-test`.
@@ -30,6 +31,7 @@ struct ResizerApp: App {
             ContentView()
                 .environmentObject(model)
                 .environmentObject(updater)
+                .environmentObject(accounts)
                 .frame(minWidth: 860, minHeight: 560)
         }
         .commands {
@@ -49,7 +51,7 @@ struct ResizerApp: App {
         }
         Settings {
             SettingsView()
-                .environmentObject(model)
+                .environmentObject(accounts)
         }
     }
 }

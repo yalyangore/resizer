@@ -41,7 +41,6 @@ enum Keychain {
 
 /// Black Forest Labs FLUX.1 Fill [pro] (paid, per image).
 enum FluxClient {
-    static let keychainAccount = "bfl-api-key"
     static let endpoint = URL(string: "https://api.bfl.ai/v1/flux-pro-1.0-fill")!
     static let keysPage = URL(string: "https://dashboard.bfl.ai/")!
     /// Approximate price per image, shown in the UI.
@@ -49,8 +48,6 @@ enum FluxClient {
     /// Longest side sent to the service.
     static let maxSide = 1440
 
-    static var apiKey: String? { Keychain.get(keychainAccount) }
-    static var hasKey: Bool { !(apiKey ?? "").isEmpty }
 
     struct Failure: LocalizedError {
         let message: String
@@ -59,11 +56,11 @@ enum FluxClient {
 
     /// Fills the `hole` of `canvas` and returns the full-resolution result with
     /// the original pixels untouched.
-    static func fill(canvas: RGBImage, hole: [Bool], prompt: String, seed: UInt64,
+    static func fill(canvas: RGBImage, hole: [Bool], prompt: String, seed: UInt64, apiKey: String?,
                      isCancelled: @escaping () -> Bool,
                      status: @escaping (String) -> Void) async throws -> RGBImage {
         guard let key = apiKey, !key.isEmpty else {
-            throw Failure(message: "Не задано ключ FLUX API. Відкрийте Resizer → Налаштування (⌘,).")
+            throw Failure(message: "Увійдіть в акаунт FLUX: Resizer → Налаштування (⌘,).")
         }
 
         // Size accepted by the model: multiples of 32, longest side <= maxSide.
@@ -159,7 +156,7 @@ enum FluxClient {
         guard let http = response as? HTTPURLResponse else { return }
         switch http.statusCode {
         case 200..<300: return
-        case 401, 403: throw Failure(message: "FLUX не прийняв ключ API (код \(http.statusCode)). Перевірте ключ у Налаштуваннях.")
+        case 401, 403: throw Failure(message: "FLUX не прийняв ключ цього акаунта (код \(http.statusCode)). Увійдіть заново в Налаштуваннях.")
         case 402: throw Failure(message: "На рахунку FLUX закінчилися кредити — поповніть баланс на dashboard.bfl.ai.")
         case 422: throw Failure(message: "FLUX не прийняв параметри запиту: \((String(data: data, encoding: .utf8) ?? "").prefix(300))")
         case 429: throw Failure(message: "Забагато одночасних запитів до FLUX. Зачекайте трохи.")
