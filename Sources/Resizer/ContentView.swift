@@ -161,6 +161,12 @@ private struct Sidebar: View {
                                 Toggle("Швидкий режим", isOn: $model.fluxFast)
                                     .help("FLUX Outpainting у режимі «fast»: швидше, але може бути трохи менше деталей.")
                             }
+                            Picker("Фон", selection: $model.fluxNewScene) {
+                                Text("Як в оригіналі").tag(false)
+                                Text("Нова сцена").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                            .help("«Як в оригіналі»: фон продовжується таким, як біля країв (біле лишається білим), домальовуються лише обрізані об'єкти. «Нова сцена»: FLUX вигадує довкола нові деталі й тло.")
                             let cost = Double(model.variantCount) * FluxClient.approxPricePerImage
                             Text("≈ $\(String(format: "%.2f", cost)) за \(model.variantCount) зобр. Запити йдуть на api.bfl.ai, оплата з вашого рахунку BFL.")
                                 .font(.caption).foregroundStyle(.secondary)

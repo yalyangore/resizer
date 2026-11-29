@@ -77,6 +77,7 @@ enum FluxClient {
     ///   arbitrary mask (fill mode).
     static func generate(model: FluxModel, canvas: RGBImage, hole: [Bool], original: CGRect?,
                          prompt: String, seed: UInt64, apiKey: String?, erase: Bool = false, fast: Bool = false,
+                         newScene: Bool = false,
                          isCancelled: @escaping () -> Bool,
                          status: @escaping (String) -> Void) async throws -> RGBImage {
         guard let key = apiKey, !key.isEmpty else {
@@ -128,7 +129,7 @@ enum FluxClient {
                 "height": th,
                 "reference_offset_x": min(tw - ow, max(0, Int((rect.minX * sx).rounded()))),
                 "reference_offset_y": min(th - oh, max(0, Int((rect.minY * sy).rounded()))),
-                "prompt": fullPrompt(prompt),
+                "prompt": fullPrompt(prompt, newScene: newScene),
                 "output_format": "png",
             ]
             if fast { body["mode"] = "fast" }
@@ -145,7 +146,7 @@ enum FluxClient {
             }
             endpoint = URL(string: "https://api.bfl.ai/v1/flux-2-pro")!
             body = [
-                "prompt": flux2Prompt(prompt),
+                "prompt": flux2Prompt(prompt, newScene: newScene),
                 "input_image": png.base64EncodedString(),
                 "width": tw,
                 "height": th,
@@ -233,8 +234,11 @@ enum FluxClient {
         return result
     }
 
-    static func flux2Prompt(_ user: String) -> String {
+    static func flux2Prompt(_ user: String, newScene: Bool = false) -> String {
         var p = "Replace every solid magenta (#FF00FF) area with a seamless, natural continuation of the surrounding picture in the same art style. Continue the background exactly as it looks next to the magenta area: if it is a plain or white background, keep it plain or white; do not invent a new scene, sky or landscape. Objects cut off by the magenta area (for example pots, coins, characters) continue and are completed naturally. Keep all other pixels exactly as they are. No magenta may remain. No text, no letters, no captions, no logos, no watermark, no borders."
+        if newScene {
+            p = "Replace every solid magenta (#FF00FF) area with a rich, detailed continuation of the scene in the same art style: extend the composition with fitting background scenery and objects, and complete objects cut off by the magenta area. Full, opaque scene edge to edge. Keep all other pixels exactly as they are. No magenta may remain. No text, no letters, no captions, no logos, no watermark, no borders."
+        }
         let t = user.trimmingCharacters(in: .whitespacesAndNewlines)
         if !t.isEmpty && !containsNonLatinLetters(t) { p = "In the magenta area add: \(t). " + p }
         return p
@@ -251,10 +255,13 @@ enum FluxClient {
         }
     }
 
-    static func fullPrompt(_ user: String) -> String {
+    static let newScenePrompt = "Seamlessly extend the existing image in the same art style with a rich, detailed continuation of the scene: fitting background scenery and objects, cut-off objects completed. Full, opaque scene edge to edge. No text, no letters, no captions, no logos, no watermark, no borders."
+
+    static func fullPrompt(_ user: String, newScene: Bool = false) -> String {
+        let base = newScene ? newScenePrompt : basePrompt
         let t = user.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.isEmpty || containsNonLatinLetters(t) { return basePrompt }
-        return "\(t). \(basePrompt)"
+        if t.isEmpty || containsNonLatinLetters(t) { return base }
+        return "\(t). \(base)"
     }
 
     private static func check(_ response: URLResponse, _ data: Data) throws {

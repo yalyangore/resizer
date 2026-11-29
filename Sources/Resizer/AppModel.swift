@@ -108,6 +108,10 @@ final class AppModel: ObservableObject {
 
     /// Fill mode: generate new content, or remove an object and rebuild the background.
     @Published var fillIntent: FillIntent = .generate
+    /// FLUX: invent new scenery around the original instead of continuing its background.
+    @Published var fluxNewScene: Bool = UserDefaults.standard.bool(forKey: "fluxNewScene") {
+        didSet { UserDefaults.standard.set(fluxNewScene, forKey: "fluxNewScene") }
+    }
     /// FLUX Outpainting "fast" mode.
     @Published var fluxFast: Bool = UserDefaults.standard.bool(forKey: "fluxFast") {
         didSet { UserDefaults.standard.set(fluxFast, forKey: "fluxFast") }
@@ -328,6 +332,7 @@ final class AppModel: ObservableObject {
         let fluxKey = FluxAccounts.shared.activeKey
         let fluxAccountID = FluxAccounts.shared.activeID
         let fast = fluxFast
+        let newScene = fluxNewScene
         let promptText = prompt
         let alpha = transparentMask
         var fillHole: [Bool]? = nil
@@ -446,7 +451,7 @@ final class AppModel: ObservableObject {
                                     model: fluxModelToUse, canvas: canvas, hole: finalHole,
                                     original: plainExpand ? rect : nil,
                                     prompt: promptText, seed: job.seed, apiKey: fluxKey,
-                                    erase: erase, fast: fast,
+                                    erase: erase, fast: fast, newScene: newScene,
                                     isCancelled: { flag.isCancelled },
                                     status: { text in
                                         if n == 1 { Task { @MainActor in model.setStage(text, flag: flag) } }
