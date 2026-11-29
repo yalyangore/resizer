@@ -89,7 +89,7 @@ final class PSDReaderTests: XCTestCase {
     }
 
     func testRGB16Bit() throws {
-        let planes = rgbPlanes().map { p in p.flatMap { [$0, 0x7F] } }
+        let planes: [[UInt8]] = rgbPlanes().map { p in p.flatMap { v -> [UInt8] in [v, 0x7F] } }
         let img = try PSDReader.read(PSDWriter.document(width: W, height: H, depth: 16, mode: 3, planes: planes, rle: false))
         check(img, x: 1, y: 1, (50, 100, 200))
     }
