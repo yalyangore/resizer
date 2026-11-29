@@ -70,11 +70,13 @@ private struct Sidebar: View {
                             .foregroundStyle(.secondary).monospacedDigit()
                     }
 
-                    Picker("", selection: $model.mode) {
-                        ForEach(EditMode.allCases) { Text($0.shortName).tag($0) }
+                    if model.hasTransparency {
+                        Label("Прозорих ділянок: \(String(format: "%.0f", max(1, model.transparencyShare * 100)))% — їх теж буде домальовано",
+                              systemImage: "checkerboard.rectangle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
 
                     if model.mode == .fill {
                         FillTools(mask: model.mask)

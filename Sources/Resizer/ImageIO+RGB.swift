@@ -40,6 +40,15 @@ enum ImageFiles {
                        provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
 
+    /// Transparency of the file's full image (no thumbnail involved), if its size
+    /// matches the loaded image.
+    static func transparency(url: URL, width: Int, height: Int) -> [Bool]? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let full = CGImageSourceCreateImageAtIndex(src, 0, nil),
+              full.width == width, full.height == height else { return nil }
+        return transparency(of: full)
+    }
+
     /// Pixels that are not fully opaque (alpha < 250), or nil if there are none.
     static func transparency(of image: CGImage) -> [Bool]? {
         switch image.alphaInfo {
@@ -85,6 +94,12 @@ enum ImageFiles {
 
     /// Loads an image with ImageIO, honouring its EXIF orientation.
     static func loadWithImageIO(url: URL) -> CGImage? {
+        // Without an EXIF rotation the full image is used as is (keeps alpha exactly).
+        if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] {
+            let orientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
+            if orientation == 1, let full = CGImageSourceCreateImageAtIndex(src, 0, nil) { return full }
+        }
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         guard let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else {
             return CGImageSourceCreateImageAtIndex(src, 0, nil)

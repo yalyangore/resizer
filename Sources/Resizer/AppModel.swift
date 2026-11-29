@@ -100,6 +100,8 @@ final class AppModel: ObservableObject {
     /// Transparent / semi-transparent pixels of the source (source size), filled too.
     private(set) var transparentMask: [Bool]?
     @Published private(set) var hasTransparency = false
+    /// Share of the source that is (semi-)transparent, 0...1.
+    @Published private(set) var transparencyShare: Double = 0
     /// Optional description of what should appear (FLUX only).
     @Published var prompt: String = ""
     var fluxReady: Bool { FluxAccounts.shared.isSignedIn }
@@ -178,17 +180,13 @@ final class AppModel: ObservableObject {
         targetWidth = img.width
         targetHeight = img.height
         applyPreset(AspectPreset.all[3])
-        transparentMask = ImageFiles.transparency(of: img)
+        // Transparency is read from the full-resolution file (thumbnails can lose alpha).
+        transparentMask = ImageFiles.transparency(url: url, width: img.width, height: img.height)
+            ?? ImageFiles.transparency(of: img)
         hasTransparency = transparentMask != nil
+        transparencyShare = transparentMask.map { m in Double(m.reduce(0) { $0 + ($1 ? 1 : 0) }) / Double(max(1, m.count)) } ?? 0
         mask.reset(width: img.width, height: img.height)
-        // Images with black/transparent margins: start with those selected.
-        mask.selectBorderBackground(of: img, threshold: 6)
-        if mask.coverage > 0.01 && mask.coverage < 0.95 {
-            mode = .fill
-        } else {
-            mask.reset(width: img.width, height: img.height)
-            mode = .expand
-        }
+        mode = .expand
 
         // Earlier generations for this exact image.
         historyKey = HistoryStore.key(for: url)

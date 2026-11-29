@@ -234,7 +234,7 @@ enum FluxClient {
     }
 
     static func flux2Prompt(_ user: String) -> String {
-        var p = "Replace every solid magenta (#FF00FF) area with a seamless, natural continuation of the surrounding picture: same scene, objects, colors, lighting and art style. Keep all other pixels exactly as they are. No magenta may remain. No text, no letters, no captions, no logos, no watermark, no borders."
+        var p = "Replace every solid magenta (#FF00FF) area with a seamless, natural continuation of the surrounding picture: same scene, objects, colors, lighting and art style. Objects cut off by the magenta area (for example pots, coins, characters, frames) must continue and be completed naturally. The result must be a full, opaque, detailed scene edge to edge: never fill with white, plain, faded or empty background. Keep all other pixels exactly as they are. No magenta may remain. No text, no letters, no captions, no logos, no watermark, no borders."
         let t = user.trimmingCharacters(in: .whitespacesAndNewlines)
         if !t.isEmpty && !containsNonLatinLetters(t) { p = "In the magenta area add: \(t). " + p }
         return p
@@ -243,7 +243,7 @@ enum FluxClient {
     /// Always tells FLUX to continue the existing picture; FLUX only understands
     /// English, and text it cannot parse tends to be drawn as lettering, so a
     /// non-Latin user description is not sent.
-    static let basePrompt = "Seamlessly extend the existing image: continue the same scene, objects, background, colors, lighting and art style naturally. No text, no letters, no captions, no logos, no watermark, no borders."
+    static let basePrompt = "Seamlessly extend the existing image: continue the same scene, objects, background, colors, lighting and art style naturally; objects cut off at the edges continue and are completed. Full, opaque, detailed scene edge to edge, never a white or empty background. No text, no letters, no captions, no logos, no watermark, no borders."
 
     static func containsNonLatinLetters(_ text: String) -> Bool {
         text.unicodeScalars.contains { s in
