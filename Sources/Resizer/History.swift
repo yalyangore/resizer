@@ -51,9 +51,12 @@ struct GenerationInfo: Codable, Identifiable, Equatable {
     let style: VariantStyle
     let seed: UInt64
     var favorite: Bool
+    /// "fill" for area fills; nil/"expand" for canvas expansion (older entries).
+    var kind: String? = nil
 
+    var isFill: Bool { kind == "fill" }
     var title: String { "\(width) × \(height)" }
-    var subtitle: String { "\(smart ? "Розумний" : "Класичний") · \(style.name)" }
+    var subtitle: String { "\(isFill ? "Заповнення" : "Розширення") · \(smart ? "Розумний" : "Класичний") · \(style.name)" }
 }
 
 /// A generation shown in the strip.

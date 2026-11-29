@@ -1,0 +1,101 @@
+import XCTest
+@testable import ResizerCore
+
+final class InpaintTests: XCTestCase {
+
+    /// The screenshot case: a picture in the lower middle of a black canvas.
+    private func letterboxed() -> (img: RGBImage, rgba: [UInt8], picture: (x0: Int, y0: Int, x1: Int, y1: Int)) {
+        let w = 120, h = 120
+        let pic = (x0: 22, y0: 45, x1: 98, y1: 120)
+        var img = RGBImage(width: w, height: h)
+        for y in pic.y0..<pic.y1 {
+            for x in pic.x0..<pic.x1 {
+                // Horizontal colour bands, plus a dark (but not black-border) blob inside.
+                let band: (Float, Float, Float) = (y / 10) % 2 == 0 ? (230, 120, 40) : (200, 60, 120)
+                let inBlob = abs(x - 60) < 4 && abs(y - 80) < 4
+                img.setPixel(x: x, y: y, inBlob ? (5, 5, 5) : band)
+            }
+        }
+        var rgba = [UInt8](repeating: 255, count: w * h * 4)
+        for i in 0..<(w * h) { for c in 0..<3 { rgba[4 * i + c] = UInt8(img.pixels[3 * i + c]) } }
+        return (img, rgba, pic)
+    }
+
+    func testBorderBackgroundFindsMarginsButNotInnerDarkAreas() {
+        let (img, rgba, pic) = letterboxed()
+        let mask = MaskOps.borderBackground(rgba: rgba, w: img.width, h: img.height, grow: 0)
+        XCTAssertTrue(mask[0])                                   // top-left margin
+        XCTAssertTrue(mask[10 * img.width + 60])                 // top margin
+        XCTAssertTrue(mask[100 * img.width + 5])                 // left margin
+        XCTAssertFalse(mask[80 * img.width + 60], "dark blob inside the picture must stay")
+        XCTAssertFalse(mask[pic.y0 * img.width + pic.x0])
+    }
+
+    func testDilate() {
+        var m = [Bool](repeating: false, count: 25)
+        m[12] = true // centre of 5x5
+        let d = MaskOps.dilate(m, w: 5, h: 5, radius: 1)
+        XCTAssertEqual(d.filter { $0 }.count, 9)
+        XCTAssertTrue(d[6]); XCTAssertTrue(d[18]); XCTAssertFalse(d[0])
+    }
+
+    func testAxisPriorPicksRowOrColumn() {
+        // 6x4: known block at columns 2...3, rows 2...3; everything else missing.
+        let w = 6, h = 4
+        var hole = [Bool](repeating: true, count: w * h)
+        for y in 2..<4 { for x in 2..<4 { hole[y * w + x] = false } }
+        let ax = Outpainter.axisPrior(hole: hole, w: w, h: h)
+        XCTAssertEqual(ax[2 * (3 * w + 0)], 1)      // left of the block: keep row
+        XCTAssertEqual(ax[2 * (0 * w + 2) + 1], 1)  // above the block: keep column
+        XCTAssertEqual(ax[2 * 0], 0); XCTAssertEqual(ax[2 * 0 + 1], 0) // corner: none
+    }
+
+    func testInpaintFillsMarginsAndKeepsPicture() throws {
+        let (img, rgba, pic) = letterboxed()
+        let mask = MaskOps.borderBackground(rgba: rgba, w: img.width, h: img.height)
+        let out = try Outpainter.inpaint(image: img, hole: mask)
+        XCTAssertEqual(out.width, img.width)
+        // Known pixels untouched.
+        for i in 0..<(img.width * img.height) where !mask[i] {
+            XCTAssertEqual(out.pixels[3 * i], img.pixels[3 * i])
+        }
+        // The left margin continues the bands row by row (no black left).
+        var err: Float = 0, n: Float = 0
+        for y in (pic.y0 + 3)..<pic.y1 {
+            let want = img.pixel(x: pic.x0 + 3, y: y)
+            for x in 0..<(pic.x0 - 3) {
+                let p = out.pixel(x: x, y: y)
+                err += abs(p.0 - want.0) + abs(p.1 - want.1) + abs(p.2 - want.2)
+                n += 3
+            }
+        }
+        XCTAssertLessThan(err / n, 25, "left margin should continue the bands (err \(err / n))")
+        // The top margin is no longer black.
+        let top = out.pixel(x: 60, y: 5)
+        XCTAssertGreaterThan(top.0 + top.1 + top.2, 150)
+    }
+
+    func testInpaintSmallInteriorHole() throws {
+        var img = RGBImage(width: 64, height: 64, fill: (40, 160, 90))
+        var hole = [Bool](repeating: false, count: 64 * 64)
+        for y in 28..<36 { for x in 28..<36 { hole[y * 64 + x] = true; img.setPixel(x: x, y: y, (255, 0, 0)) } }
+        let out = try Outpainter.inpaint(image: img, hole: hole)
+        XCTAssertEqual(out.pixel(x: 31, y: 31).1, 160, accuracy: 1)
+    }
+
+    func testInpaintWorkingResolution() throws {
+        var img = RGBImage(width: 300, height: 200, fill: (10, 20, 30))
+        var hole = [Bool](repeating: false, count: 300 * 200)
+        for y in 0..<40 { for x in 0..<300 { hole[y * 300 + x] = true; img.setPixel(x: x, y: y, (0, 0, 0)) } }
+        var opts = Outpainter.Options()
+        opts.maxWorkingSize = 100
+        let out = try Outpainter.inpaint(image: img, hole: hole, options: opts)
+        XCTAssertEqual(out.pixel(x: 150, y: 5).2, 30, accuracy: 1)
+        XCTAssertEqual(out.pixel(x: 150, y: 150).2, 30, accuracy: 0.001)
+    }
+
+    func testFullMaskIsRejected() {
+        let img = RGBImage(width: 10, height: 10)
+        XCTAssertThrowsError(try Outpainter.inpaint(image: img, hole: [Bool](repeating: true, count: 100)))
+    }
+}

@@ -69,6 +69,15 @@ private struct Sidebar: View {
                             .foregroundStyle(.secondary).monospacedDigit()
                     }
 
+                    Picker("", selection: $model.mode) {
+                        ForEach(EditMode.allCases) { Text($0.name).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+
+                    if model.mode == .fill {
+                        FillTools(mask: model.mask)
+                    } else {
                     section("Новий розмір") {
                         HStack {
                             sizeField("Ширина", value: $model.targetWidth)
@@ -95,6 +104,7 @@ private struct Sidebar: View {
                         AnchorPicker(anchor: $model.anchor)
                         Toggle("Не збільшувати оригінал", isOn: $model.keepOriginalScale)
                             .help("Увімкнено: оригінал лишається свого розміру, а все довкола домальовується. Вимкнено: оригінал масштабується, щоб заповнити полотно по одній осі.")
+                    }
                     }
 
                     section("Якість") {
@@ -229,6 +239,11 @@ private struct PreviewArea: View {
                             .interpolation(.high)
                             .frame(width: size.width, height: size.height)
                             .shadow(radius: 6)
+                    } else if model.mode == .fill {
+                        let fitScale = min((geo.size.width - 48) / CGFloat(source.width),
+                                           (geo.size.height - 48) / CGFloat(source.height))
+                        MaskCanvas(mask: model.mask, source: source, scale: max(fitScale, 0.01))
+                            .shadow(radius: 6)
                     } else {
                         let r = model.placement
                         ZStack(alignment: .topLeading) {
@@ -258,6 +273,57 @@ private struct PreviewArea: View {
     }
 }
 
+// MARK: - Fill tools
+
+private struct FillTools: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var mask: MaskModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Область для заповнення").font(.headline)
+            Text("Позначте червоним, що домалювати: пензлем, прямокутником або автоматично.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Picker("Інструмент", selection: $mask.tool) {
+                ForEach(MaskTool.allCases) { t in
+                    Label(t.name, systemImage: t.icon).tag(t)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            if mask.tool != .rectangle {
+                HStack {
+                    Text("Розмір").font(.caption)
+                    Slider(value: $mask.brushRadius, in: 2...400)
+                    Text("\(Int(mask.brushRadius * 2)) px").font(.caption).monospacedDigit().frame(width: 52, alignment: .trailing)
+                }
+            }
+            Button {
+                if let source = model.source { mask.selectBorderBackground(of: source) }
+            } label: {
+                Label("Виділити чорні/прозорі поля", systemImage: "wand.and.rays")
+                    .frame(maxWidth: .infinity)
+            }
+            .help("Чорні або прозорі ділянки, що торкаються краю кадру (як поля навколо картинки). Темні місця всередині зображення не чіпаються.")
+            HStack(spacing: 6) {
+                Button { mask.undo() } label: { Label("Назад", systemImage: "arrow.uturn.backward") }
+                    .disabled(!mask.canUndo)
+                    .keyboardShortcut("z", modifiers: .command)
+                Button { mask.invert() } label: { Label("Інвертувати", systemImage: "circle.lefthalf.filled") }
+                Button(role: .destructive) { mask.clear() } label: { Label("Очистити", systemImage: "xmark") }
+                    .disabled(mask.isEmpty)
+            }
+            .controlSize(.small)
+            .labelStyle(.titleAndIcon)
+            if !mask.isEmpty {
+                Text("Виділено \(String(format: "%.1f", mask.coverage * 100))% зображення")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
 // MARK: - Generations
 
 private struct GenerationStrip: View {
@@ -280,10 +346,10 @@ private struct GenerationStrip: View {
                 Button {
                     model.selectedID = nil
                 } label: {
-                    Label("Макет", systemImage: "rectangle.dashed")
+                    Label(model.mode == .fill ? "Маска" : "Макет", systemImage: "rectangle.dashed")
                 }
                 .controlSize(.small)
-                .help("Показати розміщення оригіналу з поточними налаштуваннями")
+                .help("Повернутися до редагування (розміщення або маски) з поточними налаштуваннями")
                 Button {
                     model.run()
                 } label: {
@@ -388,7 +454,7 @@ private struct GenerationTile: View {
 }
 
 /// Marks the area that will be synthesised.
-private struct Checkerboard: View {
+struct Checkerboard: View {
     var body: some View {
         Canvas { ctx, size in
             let cell: CGFloat = 10

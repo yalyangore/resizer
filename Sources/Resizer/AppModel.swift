@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ResizerCore
 import SwiftUI
 import UniformTypeIdentifiers
@@ -48,8 +49,19 @@ final class GuideCache: @unchecked Sendable {
     }
 }
 
+enum EditMode: String, CaseIterable, Identifiable {
+    case expand, fill
+    var id: String { rawValue }
+    var name: String { self == .expand ? "Розширити полотно" : "Заповнити область" }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
+    /// Expand the canvas, or fill a user-marked area of the original.
+    @Published var mode: EditMode = .expand { didSet { if mode != oldValue { showLayout() } } }
+    /// The fill mask (mode == .fill).
+    let mask = MaskModel()
+
     @Published private(set) var source: CGImage?
     @Published private(set) var sourceName: String = ""
     @Published var targetWidth: Int = 0 { didSet { if targetWidth != oldValue { showLayout() } } }
@@ -76,11 +88,20 @@ final class AppModel: ObservableObject {
     @Published var errorMessage: String?
 
     private var cancelFlag: CancelFlag?
+    private var maskObserver: AnyCancellable?
+
+    init() {
+        // Re-render views that depend on the mask (e.g. the run button).
+        maskObserver = mask.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+    }
     private var historyKey: String?
     private var imageCache: [UUID: CGImage] = [:]
 
     var sourceSize: (w: Int, h: Int) { (source?.width ?? 0, source?.height ?? 0) }
-    var canRun: Bool { source != nil && targetWidth > 0 && targetHeight > 0 && !isProcessing }
+    var canRun: Bool {
+        guard source != nil, !isProcessing else { return false }
+        return mode == .fill ? !mask.isEmpty : (targetWidth > 0 && targetHeight > 0)
+    }
     var selectedInfo: GenerationInfo? { generations.first { $0.id == selectedID }?.info }
     var visibleGenerations: [Generation] {
         showFavoritesOnly ? generations.filter { $0.info.favorite } : generations
@@ -118,6 +139,15 @@ final class AppModel: ObservableObject {
         targetWidth = img.width
         targetHeight = img.height
         applyPreset(AspectPreset.all[3])
+        mask.reset(width: img.width, height: img.height)
+        // Images with black/transparent margins: start with those selected.
+        mask.selectBorderBackground(of: img, threshold: 6)
+        if mask.coverage > 0.01 && mask.coverage < 0.95 {
+            mode = .fill
+        } else {
+            mask.reset(width: img.width, height: img.height)
+            mode = .expand
+        }
 
         // Earlier generations for this exact image.
         historyKey = HistoryStore.key(for: url)
@@ -241,8 +271,10 @@ final class AppModel: ObservableObject {
     /// presets and random seeds; each is added to the strip as soon as it is ready.
     func run(count: Int? = nil) {
         guard canRun, let source else { return }
-        let rect = placement
-        let W = targetWidth, H = targetHeight
+        let fill = mode == .fill
+        let fillHole: [Bool]? = fill ? mask.hole : nil
+        let rect = fill ? CGRect(x: 0, y: 0, width: source.width, height: source.height) : placement
+        let W = fill ? source.width : targetWidth, H = fill ? source.height : targetHeight
         guard W <= 20000, H <= 20000 else {
             errorMessage = "Максимальний розмір — 20000 × 20000 пікселів."
             return
@@ -293,24 +325,31 @@ final class AppModel: ObservableObject {
                     job.style.apply(to: &options)
                     options.seed = job.seed
                     var lastSent = -1.0
-                    let filled = try Outpainter.outpaint(
-                        source: rgb, canvasWidth: W, canvasHeight: H,
-                        originX: Int(rect.minX), originY: Int(rect.minY),
-                        options: options,
-                        guide: guideProvider,
-                        progress: { p in
-                            let overall = (Double(i) + p) / Double(n)
-                            guard overall - lastSent >= 0.005 || p >= 1 else { return }
-                            lastSent = overall
-                            Task { @MainActor in
-                                model.updateProgress(overall, flag: flag)
-                                if p > 0 { model.setStage(label, flag: flag) }
-                            }
-                        },
-                        isCancelled: { flag.isCancelled })
+                    let report: (Double) -> Void = { p in
+                        let overall = (Double(i) + p) / Double(n)
+                        guard overall - lastSent >= 0.005 || p >= 1 else { return }
+                        lastSent = overall
+                        Task { @MainActor in
+                            model.updateProgress(overall, flag: flag)
+                            if p > 0 { model.setStage(label, flag: flag) }
+                        }
+                    }
+                    let filled: RGBImage
+                    if let fillHole {
+                        filled = try Outpainter.inpaint(
+                            image: rgb, hole: fillHole, options: options, guide: guideProvider,
+                            progress: report, isCancelled: { flag.isCancelled })
+                    } else {
+                        filled = try Outpainter.outpaint(
+                            source: rgb, canvasWidth: W, canvasHeight: H,
+                            originX: Int(rect.minX), originY: Int(rect.minY),
+                            options: options, guide: guideProvider,
+                            progress: report, isCancelled: { flag.isCancelled })
+                    }
                     guard let image = filled.makeCGImage() else { continue }
                     let info = GenerationInfo(id: UUID(), date: Date(), width: W, height: H, smart: smart,
-                                              style: job.style, seed: job.seed, favorite: false)
+                                              style: job.style, seed: job.seed, favorite: false,
+                                              kind: fill ? "fill" : "expand")
                     if let key { try? HistoryStore.saveImage(image, key: key, id: info.id) }
                     let thumb = ImageFiles.thumbnail(of: image)
                     await model.add(Generation(info: info, thumbnail: thumb), image: image,

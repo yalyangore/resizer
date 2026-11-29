@@ -5,6 +5,12 @@ public struct OutpaintCancelled: Error {
     public init() {}
 }
 
+public struct OutpaintError: LocalizedError {
+    public let message: String
+    public init(_ message: String) { self.message = message }
+    public var errorDescription: String? { message }
+}
+
 /// Extends ("outpaints") an image onto a larger canvas by synthesising the
 /// missing regions from patches of the image itself.
 ///
@@ -153,6 +159,120 @@ public enum Outpainter {
             for k in 0..<(width * 3) { out[d + k] = img.pixels[s + k] }
         }
         return RGBImage(width: width, height: height, pixels: out)
+    }
+
+    // MARK: - Filling an arbitrary area
+
+    /// Fills the pixels where `hole` is true (any shape: black borders, objects
+    /// to remove, ...). Large images are synthesised at `maxWorkingSize` and the
+    /// known pixels are returned unchanged.
+    public static func inpaint(image: RGBImage, hole: [Bool],
+                               options: Options = Options(),
+                               guide guideProvider: GuideProvider? = nil,
+                               progress: ((Double) -> Void)? = nil,
+                               isCancelled: (() -> Bool)? = nil) throws -> RGBImage {
+        let W = image.width, H = image.height
+        precondition(hole.count == W * H, "mask size mismatch")
+        guard hole.contains(true) else { progress?(1); return image }
+        guard hole.contains(false) else { throw OutpaintError("Маска закриває все зображення — нема з чого домальовувати.") }
+
+        // Working resolution: a working pixel is missing if any part of it is.
+        let f = min(1.0, Double(options.maxWorkingSize) / Double(max(W, H)))
+        let ww = max(1, Int((Double(W) * f).rounded()))
+        let wh = max(1, Int((Double(H) * f).rounded()))
+        let work: RGBImage
+        let workHole: [Bool]
+        if ww == W && wh == H {
+            work = image
+            workHole = hole
+        } else {
+            work = image.resized(width: ww, height: wh)
+            workHole = resizeMask(hole, w: W, h: H, toW: ww, toH: wh)
+        }
+        guard workHole.contains(false) else { throw OutpaintError("Маска закриває все зображення — нема з чого домальовувати.") }
+
+        let axis = axisPrior(hole: workHole, w: ww, h: wh)
+
+        var guide: RGBImage? = nil
+        var guideShare = 0.0
+        if let provider = guideProvider {
+            if isCancelled?() == true { throw OutpaintCancelled() }
+            if let g = try provider(work, workHole), g.width == ww, g.height == wh {
+                guide = g
+                guideShare = 0.1
+                progress?(guideShare)
+            }
+        }
+        let share = guideShare
+        var scaledProgress: ((Double) -> Void)? = nil
+        if let progress {
+            scaledProgress = { v in progress(share + (1 - share) * v) }
+        }
+        let filled = try complete(image: work, hole: workHole, axis: axis, guide: guide, options: options,
+                                  progress: scaledProgress, isCancelled: isCancelled)
+
+        var result = (ww == W && wh == H) ? filled : filled.resized(width: W, height: H)
+        for i in 0..<(W * H) where !hole[i] {
+            result.pixels[3 * i] = image.pixels[3 * i]
+            result.pixels[3 * i + 1] = image.pixels[3 * i + 1]
+            result.pixels[3 * i + 2] = image.pixels[3 * i + 2]
+        }
+        progress?(1)
+        return result
+    }
+
+    /// Downscales a mask; a target pixel is in the hole if any source pixel it covers is.
+    static func resizeMask(_ hole: [Bool], w: Int, h: Int, toW: Int, toH: Int) -> [Bool] {
+        var out = [Bool](repeating: false, count: toW * toH)
+        let sx = Double(w) / Double(toW), sy = Double(h) / Double(toH)
+        for y in 0..<h {
+            let ty = min(toH - 1, Int(Double(y) / sy))
+            for x in 0..<w where hole[y * w + x] {
+                out[ty * toW + min(toW - 1, Int(Double(x) / sx))] = true
+            }
+        }
+        return out
+    }
+
+    /// Positional prior for an arbitrary hole: a missing pixel whose nearest known
+    /// pixel along its row is closer than along its column keeps to its row
+    /// (weight on |dy|), otherwise to its column (weight on |dx|). Pixels with no
+    /// known pixel in either their row or column get no prior.
+    public static func axisPrior(hole: [Bool], w: Int, h: Int) -> [Float] {
+        let inf = Int.max / 4
+        var rowDist = [Int](repeating: inf, count: w * h)
+        var colDist = [Int](repeating: inf, count: w * h)
+        for y in 0..<h {
+            var last = -inf
+            for x in 0..<w {
+                let i = y * w + x
+                if !hole[i] { last = x } else if last > -inf { rowDist[i] = x - last }
+            }
+            last = inf
+            for x in stride(from: w - 1, through: 0, by: -1) {
+                let i = y * w + x
+                if !hole[i] { last = x } else if last < inf { rowDist[i] = min(rowDist[i], last - x) }
+            }
+        }
+        for x in 0..<w {
+            var last = -inf
+            for y in 0..<h {
+                let i = y * w + x
+                if !hole[i] { last = y } else if last > -inf { colDist[i] = y - last }
+            }
+            last = inf
+            for y in stride(from: h - 1, through: 0, by: -1) {
+                let i = y * w + x
+                if !hole[i] { last = y } else if last < inf { colDist[i] = min(colDist[i], last - y) }
+            }
+        }
+        var axis = [Float](repeating: 0, count: w * h * 2)
+        for i in 0..<(w * h) where hole[i] {
+            let r = rowDist[i], c = colDist[i]
+            if r == inf && c == inf { continue }
+            if r <= c { axis[2 * i] = 1 } else { axis[2 * i + 1] = 1 }
+        }
+        return axis
     }
 
     // MARK: - Image completion
