@@ -219,6 +219,12 @@ private struct Sidebar: View {
                             .disabled(!model.canRun)
                             .keyboardShortcut(.return, modifiers: .command)
                         }
+                        if let notice = model.notice, !model.isProcessing {
+                            Label(notice, systemImage: "exclamationmark.triangle")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         if model.selectedImage != nil {
                             Button {
                                 model.savePanel()

@@ -68,14 +68,44 @@ enum FluxClient {
 
     struct Failure: LocalizedError {
         let message: String
+        var moderated = false
         var errorDescription: String? { message }
     }
+
+    /// BFL moderation strictness: 0 = strictest ... 5+ = most permissive the
+    /// endpoints accept (default on the service is 2).
+    static let safetyTolerance = 5
+    /// Extra attempts with a new seed when the result is moderated.
+    static let moderationRetries = 2
 
     /// Generates the missing area of `canvas` (`hole`) and returns the full-resolution
     /// canvas with the original pixels untouched.
     /// - `original`: where the source sits on the canvas (expand mode); nil for an
     ///   arbitrary mask (fill mode).
+    /// `generateOnce` with automatic retries (new seed) when the result is moderated.
     static func generate(model: FluxModel, canvas: RGBImage, hole: [Bool], original: CGRect?,
+                         prompt: String, seed: UInt64, apiKey: String?, erase: Bool = false, fast: Bool = false,
+                         newScene: Bool = false,
+                         isCancelled: @escaping () -> Bool,
+                         status: @escaping (String) -> Void,
+                         progress: @escaping (Double) -> Void = { _ in }) async throws -> RGBImage {
+        var attempt = 0
+        var currentSeed = seed
+        while true {
+            do {
+                return try await generateOnce(model: model, canvas: canvas, hole: hole, original: original,
+                                              prompt: prompt, seed: currentSeed, apiKey: apiKey, erase: erase,
+                                              fast: fast, newScene: newScene, isCancelled: isCancelled,
+                                              status: status, progress: progress)
+            } catch let f as Failure where f.moderated && attempt < moderationRetries {
+                attempt += 1
+                currentSeed = UInt64.random(in: 1...UInt64.max)
+                status("FLUX: результат відхилено модерацією, пробую ще раз (\(attempt)/\(moderationRetries))…")
+            }
+        }
+    }
+
+    static func generateOnce(model: FluxModel, canvas: RGBImage, hole: [Bool], original: CGRect?,
                          prompt: String, seed: UInt64, apiKey: String?, erase: Bool = false, fast: Bool = false,
                          newScene: Bool = false,
                          isCancelled: @escaping () -> Bool,
@@ -107,6 +137,7 @@ enum FluxClient {
                 "mask": mask.base64EncodedString(),
                 "seed": Int(seed % 2_147_483_647),
                 "output_format": "png",
+                "safety_tolerance": safetyTolerance,
             ]
             let result = try await run(endpoint: endpoint, body: body, key: key, isCancelled: isCancelled, status: status, progress: progress)
             return MaskOps.composite(base: canvas, fill: result, hole: hole)
@@ -132,6 +163,7 @@ enum FluxClient {
                 "reference_offset_y": min(th - oh, max(0, Int((rect.minY * sy).rounded()))),
                 "prompt": fullPrompt(prompt, newScene: newScene),
                 "output_format": "png",
+                "safety_tolerance": safetyTolerance,
             ]
             if fast { body["mode"] = "fast" }
         case .flux2:
@@ -153,6 +185,7 @@ enum FluxClient {
                 "height": th,
                 "seed": Int(seed % 2_147_483_647),
                 "output_format": "png",
+                "safety_tolerance": safetyTolerance,
             ]
         }
 
@@ -229,8 +262,10 @@ enum FluxClient {
                 }
             case "Pending", "Queued", "Processing", "":
                 continue
-            case "Content Moderated", "Request Moderated":
-                throw Failure(message: "FLUX відхилив запит модерацією вмісту.")
+            case "Content Moderated":
+                throw Failure(message: "FLUX відхилив згенерований результат модерацією вмісту.", moderated: true)
+            case "Request Moderated":
+                throw Failure(message: "FLUX відхилив вхідне зображення або опис модерацією вмісту (буває з артами казино/слотів).", moderated: true)
             case "Task not found":
                 throw Failure(message: "FLUX втратив завдання. Спробуйте ще раз.")
             default:

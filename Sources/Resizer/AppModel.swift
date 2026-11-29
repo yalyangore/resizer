@@ -389,6 +389,7 @@ final class AppModel: ObservableObject {
         progress = 0
         stage = n > 1 ? "Варіант 1 з \(n)…" : "Домальовую…"
         errorMessage = nil
+        notice = nil
 
         let model = self
         var guide: Outpainter.GuideProvider? = nil
@@ -458,9 +459,12 @@ final class AppModel: ObservableObject {
                     await model.setStage(label, flag: flag)
                     await model.updateProgress(0.02, flag: flag)
                     let tracker = ProgressTracker(count: n)
-                    try await withThrowingTaskGroup(of: (Int, RGBImage).self) { group in
+                    var failures: [Error] = []
+                    var succeeded = 0
+                    await withTaskGroup(of: (Int, Result<RGBImage, Error>).self) { group in
                         for (i, job) in jobs.enumerated() {
                             group.addTask {
+                                do {
                                 let filled = try await FluxClient.generate(
                                     model: fluxModelToUse, canvas: canvas, hole: finalHole,
                                     original: plainExpand ? rect : nil,
@@ -475,19 +479,37 @@ final class AppModel: ObservableObject {
                                         let overall = tracker.set(i, p)
                                         Task { @MainActor in model.updateProgress(overall, flag: flag) }
                                     })
-                                return (i, filled)
+                                return (i, .success(filled))
+                                } catch {
+                                    return (i, .failure(error))
+                                }
                             }
                         }
                         var done = 0
                         var first = true
-                        for try await (i, filled) in group {
+                        for await (i, outcome) in group {
                             done += 1
-                            await store(filled, job: jobs[i], index: first ? 0 : i + 1)
-                            first = false
+                            switch outcome {
+                            case .success(let filled):
+                                await store(filled, job: jobs[i], index: first ? 0 : i + 1)
+                                first = false
+                                succeeded += 1
+                            case .failure(let error):
+                                failures.append(error)
+                            }
                             let overall = tracker.set(i, 1)
                             await model.updateProgress(overall, flag: flag)
                             if n > 1 && done < n { await model.setStage("FLUX: готово \(done) з \(n)…", flag: flag) }
                         }
+                    }
+                    if flag.isCancelled { throw OutpaintCancelled() }
+                    if succeeded == 0, let first = failures.first { throw first }
+                    if !failures.isEmpty {
+                        let moderated = failures.filter { ($0 as? FluxClient.Failure)?.moderated == true }.count
+                        let note = moderated == failures.count
+                            ? "\(failures.count) з \(n) варіантів FLUX відхилив модерацією (навіть після повторів). Решту збережено."
+                            : "\(failures.count) з \(n) варіантів не вдалося: \(failures[0].localizedDescription) Решту збережено."
+                        await model.setNotice(note, flag: flag)
                     }
                 } else {
                     for (i, job) in jobs.enumerated() {
@@ -674,6 +696,14 @@ final class AppModel: ObservableObject {
         if showFavoritesOnly { showFavoritesOnly = false }
         if selectIt { selectedID = g.id }
         persistIndex()
+    }
+
+    /// Non-blocking message shown after a run (some variants failed).
+    @Published var notice: String?
+
+    private func setNotice(_ text: String, flag: CancelFlag) {
+        guard cancelFlag === flag else { return }
+        notice = text
     }
 
     private func setStage(_ text: String, flag: CancelFlag) {
