@@ -12,16 +12,22 @@ struct ContentView: View {
                 .frame(width: 280)
                 .background(.regularMaterial)
             Divider()
-            PreviewArea()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(nsColor: .underPageBackgroundColor))
-                .overlay {
-                    if isDropTargeted {
-                        RoundedRectangle(cornerRadius: 12)
-                            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [8]))
-                            .padding(12)
-                    }
+            VStack(spacing: 0) {
+                PreviewArea()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if model.source != nil && !model.generations.isEmpty {
+                    Divider()
+                    GenerationStrip()
                 }
+            }
+            .background(Color(nsColor: .underPageBackgroundColor))
+            .overlay {
+                if isDropTargeted {
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [8]))
+                        .padding(12)
+                }
+            }
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             guard let provider = providers.first else { return false }
@@ -102,6 +108,13 @@ private struct Sidebar: View {
                         }
                     }
 
+                    section("Варіанти") {
+                        Stepper(value: $model.variantCount, in: 1...6) {
+                            Text("За раз: \(model.variantCount)").monospacedDigit()
+                        }
+                        .help("Кожен варіант використовує інший стиль (\(VariantStyle.allCases.map(\.name).joined(separator: ", "))) і випадкове зерно. Усі результати зберігаються в стрічці під переглядом.")
+                    }
+
                     section("") {
                         if model.isProcessing {
                             if model.progress <= 0 {
@@ -117,7 +130,8 @@ private struct Sidebar: View {
                             Button {
                                 model.run()
                             } label: {
-                                Label("Домалювати", systemImage: "wand.and.stars")
+                                Label(model.variantCount == 1 ? "Домалювати" : "Створити \(model.variantCount) варіанти",
+                                      systemImage: "wand.and.stars")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
@@ -125,18 +139,18 @@ private struct Sidebar: View {
                             .disabled(!model.canRun)
                             .keyboardShortcut(.return, modifiers: .command)
                         }
-                        if model.result != nil {
+                        if model.selectedImage != nil {
                             Button {
                                 model.savePanel()
                             } label: {
-                                Label("Зберегти…", systemImage: "square.and.arrow.down")
+                                Label("Зберегти вибраний…", systemImage: "square.and.arrow.down")
                                     .frame(maxWidth: .infinity)
                             }
                             .controlSize(.large)
                         }
                     }
                 } else {
-                    Text("Перетягніть зображення у вікно або відкрийте файл. Задайте новий розмір — Resizer домалює відсутні частини, продовжуючи текстури та фон оригіналу.")
+                    Text("Перетягніть зображення (JPEG, PNG, HEIC, TIFF, PSD, PSB…) у вікно або відкрийте файл. Задайте новий розмір — Resizer домалює відсутні частини, продовжуючи текстури та фон оригіналу.")
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -201,13 +215,15 @@ private struct PreviewArea: View {
 
     var body: some View {
         GeometryReader { geo in
-            let W = CGFloat(max(model.targetWidth, 1)), H = CGFloat(max(model.targetHeight, 1))
+            let shown = model.selectedImage
+            let W = CGFloat(max(shown?.width ?? model.targetWidth, 1))
+            let H = CGFloat(max(shown?.height ?? model.targetHeight, 1))
             let scale = min((geo.size.width - 48) / W, (geo.size.height - 48) / H)
             let size = CGSize(width: max(W * scale, 1), height: max(H * scale, 1))
 
             ZStack {
                 if let source = model.source {
-                    if let result = model.result {
+                    if let result = shown {
                         Image(decorative: result, scale: 1)
                             .resizable()
                             .interpolation(.high)
@@ -239,6 +255,135 @@ private struct PreviewArea: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
+    }
+}
+
+// MARK: - Generations
+
+private struct GenerationStrip: View {
+    @EnvironmentObject var model: AppModel
+    @State private var confirmClear = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Text("Генерації").font(.headline)
+                Text("\(model.generations.count)").foregroundStyle(.secondary).monospacedDigit()
+                if let info = model.selectedInfo {
+                    Text("· \(info.title) · \(info.subtitle)")
+                        .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer()
+                Toggle(isOn: $model.showFavoritesOnly) { Label("Лише найкращі", systemImage: "star.fill") }
+                    .toggleStyle(.button)
+                    .controlSize(.small)
+                Button {
+                    model.selectedID = nil
+                } label: {
+                    Label("Макет", systemImage: "rectangle.dashed")
+                }
+                .controlSize(.small)
+                .help("Показати розміщення оригіналу з поточними налаштуваннями")
+                Button {
+                    model.run()
+                } label: {
+                    Label("Ще варіанти", systemImage: "plus.square.on.square")
+                }
+                .controlSize(.small)
+                .disabled(!model.canRun)
+                Button(role: .destructive) {
+                    confirmClear = true
+                } label: {
+                    Label("Очистити", systemImage: "trash")
+                }
+                .controlSize(.small)
+                .disabled(model.isProcessing)
+            }
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 10) {
+                        ForEach(model.visibleGenerations) { g in
+                            GenerationTile(generation: g, selected: g.id == model.selectedID)
+                                .id(g.id)
+                                .onTapGesture { model.selectedID = g.id }
+                                .contextMenu {
+                                    Button(g.info.favorite ? "Зняти позначку «найкращий»" : "Позначити як найкращий") {
+                                        model.toggleFavorite(g.id)
+                                    }
+                                    Button("Зберегти…") {
+                                        model.selectedID = g.id
+                                        model.savePanel()
+                                    }
+                                    Divider()
+                                    Button("Видалити", role: .destructive) { model.delete(g.id) }
+                                }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .onChange(of: model.selectedID) { id in
+                    if let id { withAnimation { proxy.scrollTo(id, anchor: .center) } }
+                }
+            }
+            .frame(height: 118)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.bar)
+        .confirmationDialog("Видалити генерації цього зображення?", isPresented: $confirmClear) {
+            Button("Видалити все, крім найкращих", role: .destructive) { model.clearHistory(keepFavorites: true) }
+            Button("Видалити все", role: .destructive) { model.clearHistory(keepFavorites: false) }
+        }
+        .background {
+            // ⌘[ / ⌘] switch between generations.
+            Group {
+                Button("") { model.selectNeighbour(-1) }.keyboardShortcut("[", modifiers: .command)
+                Button("") { model.selectNeighbour(1) }.keyboardShortcut("]", modifiers: .command)
+            }
+            .opacity(0)
+        }
+    }
+}
+
+private struct GenerationTile: View {
+    @EnvironmentObject var model: AppModel
+    let generation: Generation
+    let selected: Bool
+
+    var body: some View {
+        VStack(spacing: 3) {
+            ZStack(alignment: .topTrailing) {
+                Group {
+                    if let thumb = generation.thumbnail {
+                        Image(decorative: thumb, scale: 1).resizable().scaledToFit()
+                    } else {
+                        Color.secondary.opacity(0.2)
+                    }
+                }
+                .frame(width: 130, height: 80)
+                .background(Color.black.opacity(0.05))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6)
+                    .stroke(selected ? Color.accentColor : Color.clear, lineWidth: 3))
+
+                Button {
+                    model.toggleFavorite(generation.id)
+                } label: {
+                    Image(systemName: generation.info.favorite ? "star.fill" : "star")
+                        .foregroundStyle(generation.info.favorite ? Color.yellow : Color.white)
+                        .shadow(radius: 2)
+                        .padding(5)
+                }
+                .buttonStyle(.plain)
+                .help("Найкращий")
+            }
+            Text(generation.info.style.name + (generation.info.smart ? "" : " · клас."))
+                .font(.caption2)
+                .foregroundStyle(selected ? .primary : .secondary)
+                .lineLimit(1)
+        }
+        .frame(width: 130)
+        .contentShape(Rectangle())
     }
 }
 

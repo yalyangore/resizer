@@ -44,7 +44,7 @@ struct ResizerApp: App {
             CommandGroup(replacing: .saveItem) {
                 Button("Зберегти…") { model.savePanel() }
                     .keyboardShortcut("s")
-                    .disabled(model.result == nil)
+                    .disabled(model.selectedImage == nil)
             }
         }
     }

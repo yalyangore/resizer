@@ -30,19 +30,45 @@ final class CancelFlag: @unchecked Sendable {
     var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return value }
 }
 
+/// Computes the neural guide once and reuses it for every variant of a batch.
+final class GuideCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    private var image: RGBImage?
+    func value(_ make: () throws -> RGBImage?) rethrows -> RGBImage? {
+        lock.lock()
+        if done { defer { lock.unlock() }; return image }
+        lock.unlock()
+        let g = try make()
+        lock.lock()
+        image = g
+        done = true
+        lock.unlock()
+        return g
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published private(set) var source: CGImage?
     @Published private(set) var sourceName: String = ""
-    @Published var targetWidth: Int = 0 { didSet { if targetWidth != oldValue { invalidate() } } }
-    @Published var targetHeight: Int = 0 { didSet { if targetHeight != oldValue { invalidate() } } }
-    @Published var anchor: Anchor = .center { didSet { if anchor != oldValue { invalidate() } } }
+    @Published var targetWidth: Int = 0 { didSet { if targetWidth != oldValue { showLayout() } } }
+    @Published var targetHeight: Int = 0 { didSet { if targetHeight != oldValue { showLayout() } } }
+    @Published var anchor: Anchor = .center { didSet { if anchor != oldValue { showLayout() } } }
     /// When false the original is scaled to touch the canvas edges on one axis.
-    @Published var keepOriginalScale: Bool = true { didSet { if keepOriginalScale != oldValue { invalidate() } } }
+    @Published var keepOriginalScale: Bool = true { didSet { if keepOriginalScale != oldValue { showLayout() } } }
     /// Neural structure guide (LaMa) + patch texture; off = patches only.
-    @Published var useSmartMode: Bool = LaMaGuide.shared.isAvailable { didSet { if useSmartMode != oldValue { invalidate() } } }
+    @Published var useSmartMode: Bool = LaMaGuide.shared.isAvailable
     var smartModeAvailable: Bool { LaMaGuide.shared.isAvailable }
-    @Published private(set) var result: CGImage?
+    /// How many variants one click produces.
+    @Published var variantCount: Int = 3
+
+    /// All generations for the current image (oldest first), remembered on disk.
+    @Published private(set) var generations: [Generation] = []
+    @Published var selectedID: UUID? { didSet { loadSelectedImage() } }
+    @Published private(set) var selectedImage: CGImage?
+    @Published var showFavoritesOnly = false
+
     @Published private(set) var isProcessing = false
     @Published private(set) var progress: Double = 0
     /// Human-readable step shown next to the progress bar.
@@ -50,9 +76,15 @@ final class AppModel: ObservableObject {
     @Published var errorMessage: String?
 
     private var cancelFlag: CancelFlag?
+    private var historyKey: String?
+    private var imageCache: [UUID: CGImage] = [:]
 
     var sourceSize: (w: Int, h: Int) { (source?.width ?? 0, source?.height ?? 0) }
     var canRun: Bool { source != nil && targetWidth > 0 && targetHeight > 0 && !isProcessing }
+    var selectedInfo: GenerationInfo? { generations.first { $0.id == selectedID }?.info }
+    var visibleGenerations: [Generation] {
+        showFavoritesOnly ? generations.filter { $0.info.favorite } : generations
+    }
 
     /// Rectangle (in canvas pixels, top-left origin) the original occupies.
     var placement: CGRect {
@@ -70,34 +102,49 @@ final class AppModel: ObservableObject {
     // MARK: Files
 
     func open(url: URL) {
-        guard let img = ImageFiles.load(url: url) else {
-            errorMessage = "Не вдалося відкрити «\(url.lastPathComponent)»."
+        let img: CGImage
+        do {
+            img = try ImageFiles.load(url: url)
+        } catch {
+            errorMessage = "Не вдалося відкрити «\(url.lastPathComponent)»: \(error.localizedDescription)"
             return
         }
         cancel()
         source = img
         sourceName = url.deletingPathExtension().lastPathComponent
-        result = nil
+        imageCache = [:]
+        selectedID = nil
+        showFavoritesOnly = false
         targetWidth = img.width
         targetHeight = img.height
         applyPreset(AspectPreset.all[3])
+
+        // Earlier generations for this exact image.
+        historyKey = HistoryStore.key(for: url)
+        if let key = historyKey {
+            generations = HistoryStore.loadIndex(key: key).map {
+                Generation(info: $0, thumbnail: HistoryStore.loadThumbnail(key: key, id: $0.id))
+            }
+        } else {
+            generations = []
+        }
     }
 
     func openPanel() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image]
+        panel.allowedContentTypes = ImageFiles.openableTypes
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url { open(url: url) }
     }
 
     func savePanel() {
-        guard let result else { return }
+        guard let image = selectedImage, let info = selectedInfo else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png, .jpeg, .tiff]
-        panel.nameFieldStringValue = "\(sourceName.isEmpty ? "image" : sourceName)-\(result.width)x\(result.height).png"
+        panel.nameFieldStringValue = "\(sourceName.isEmpty ? "image" : sourceName)-\(info.width)x\(info.height).png"
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let url = panel.url {
-            do { try ImageFiles.save(result, to: url) } catch { errorMessage = error.localizedDescription }
+            do { try ImageFiles.save(image, to: url) } catch { errorMessage = error.localizedDescription }
         }
     }
 
@@ -128,13 +175,71 @@ final class AppModel: ObservableObject {
         targetHeight = sourceSize.h
     }
 
-    private func invalidate() {
-        if result != nil { result = nil }
+    /// Settings changed: show the layout preview instead of a generation.
+    private func showLayout() {
+        if selectedID != nil && !isProcessing { selectedID = nil }
+    }
+
+    // MARK: Generations
+
+    private func loadSelectedImage() {
+        guard let id = selectedID else { selectedImage = nil; return }
+        if let img = imageCache[id] { selectedImage = img; return }
+        if let key = historyKey, let img = HistoryStore.loadImage(key: key, id: id) {
+            imageCache[id] = img
+            selectedImage = img
+        } else {
+            selectedImage = nil
+        }
+    }
+
+    func toggleFavorite(_ id: UUID) {
+        guard let i = generations.firstIndex(where: { $0.id == id }) else { return }
+        generations[i].info.favorite.toggle()
+        persistIndex()
+    }
+
+    func delete(_ id: UUID) {
+        guard let i = generations.firstIndex(where: { $0.id == id }) else { return }
+        generations.remove(at: i)
+        imageCache[id] = nil
+        if let key = historyKey { HistoryStore.delete(key: key, id: id) }
+        if selectedID == id { selectedID = generations.last?.id }
+        persistIndex()
+    }
+
+    func clearHistory(keepFavorites: Bool) {
+        let removed = generations.filter { !(keepFavorites && $0.info.favorite) }
+        for g in removed {
+            imageCache[g.id] = nil
+            if let key = historyKey { HistoryStore.delete(key: key, id: g.id) }
+        }
+        generations.removeAll { g in removed.contains { $0.id == g.id } }
+        if let id = selectedID, !generations.contains(where: { $0.id == id }) { selectedID = nil }
+        persistIndex()
+    }
+
+    /// Selects the neighbour in the strip (⌘[ / ⌘]).
+    func selectNeighbour(_ step: Int) {
+        let list = visibleGenerations
+        guard !list.isEmpty else { return }
+        guard let id = selectedID, let i = list.firstIndex(where: { $0.id == id }) else {
+            selectedID = (step > 0 ? list.first : list.last)?.id
+            return
+        }
+        selectedID = list[max(0, min(list.count - 1, i + step))].id
+    }
+
+    private func persistIndex() {
+        guard let key = historyKey else { return }
+        HistoryStore.saveIndex(generations.map(\.info), key: key)
     }
 
     // MARK: Processing
 
-    func run() {
+    /// Creates `count` variants (default: `variantCount`) with different engine
+    /// presets and random seeds; each is added to the strip as soon as it is ready.
+    func run(count: Int? = nil) {
         guard canRun, let source else { return }
         let rect = placement
         let W = targetWidth, H = targetHeight
@@ -142,50 +247,89 @@ final class AppModel: ObservableObject {
             errorMessage = "Максимальний розмір — 20000 × 20000 пікселів."
             return
         }
+        let n = max(1, min(12, count ?? variantCount))
+        let styles = VariantStyle.allCases
+        let offset = generations.count
+        let jobs: [(style: VariantStyle, seed: UInt64)] = (0..<n).map { i in
+            (styles[(offset + i) % styles.count], UInt64.random(in: 1...UInt64.max))
+        }
+        let smart = useSmartMode && smartModeAvailable
+        let key = historyKey
+
         let flag = CancelFlag()
         cancelFlag = flag
         isProcessing = true
         progress = 0
-        stage = "Домальовую…"
+        stage = n > 1 ? "Варіант 1 з \(n)…" : "Домальовую…"
         errorMessage = nil
 
         let model = self
         var guide: Outpainter.GuideProvider? = nil
-        if useSmartMode && smartModeAvailable {
+        if smart {
+            let cache = GuideCache()
             guide = { canvas, hole in
-                Task { @MainActor in model.setStage("Нейромережа аналізує зображення…", flag: flag) }
-                // On failure or timeout fall back to patches only.
-                let g = try LaMaGuide.shared.makeGuide(canvas: canvas, hole: hole, timeout: 90,
-                                                       isCancelled: { flag.isCancelled })
-                Task { @MainActor in model.setStage("Домальовую…", flag: flag) }
-                return g
+                try cache.value {
+                    Task { @MainActor in model.setStage("Нейромережа аналізує зображення…", flag: flag) }
+                    // On failure or timeout fall back to patches only.
+                    return try LaMaGuide.shared.makeGuide(canvas: canvas, hole: hole, timeout: 90,
+                                                          isCancelled: { flag.isCancelled })
+                }
             }
         }
         let guideProvider = guide
+
         Task.detached(priority: .userInitiated) {
-            let outcome: Result<CGImage?, Error>
+            var failure: Error?
             do {
                 guard let rgb = RGBImage(cgImage: source, width: Int(rect.width), height: Int(rect.height)) else {
                     throw NSError(domain: "Resizer", code: 3,
                                   userInfo: [NSLocalizedDescriptionKey: "Не вдалося прочитати пікселі зображення."])
                 }
-                var lastSent = -1.0
-                let filled = try Outpainter.outpaint(
-                    source: rgb, canvasWidth: W, canvasHeight: H,
-                    originX: Int(rect.minX), originY: Int(rect.minY),
-                    guide: guideProvider,
-                    progress: { p in
-                        guard p - lastSent >= 0.005 || p >= 1 else { return }
-                        lastSent = p
-                        Task { @MainActor in model.updateProgress(p, flag: flag) }
-                    },
-                    isCancelled: { flag.isCancelled })
-                outcome = .success(filled.makeCGImage())
+                for (i, job) in jobs.enumerated() {
+                    if flag.isCancelled { throw OutpaintCancelled() }
+                    let label = n > 1 ? "Варіант \(i + 1) з \(n)…" : "Домальовую…"
+                    await model.setStage(label, flag: flag)
+                    var options = Outpainter.Options()
+                    job.style.apply(to: &options)
+                    options.seed = job.seed
+                    var lastSent = -1.0
+                    let filled = try Outpainter.outpaint(
+                        source: rgb, canvasWidth: W, canvasHeight: H,
+                        originX: Int(rect.minX), originY: Int(rect.minY),
+                        options: options,
+                        guide: guideProvider,
+                        progress: { p in
+                            let overall = (Double(i) + p) / Double(n)
+                            guard overall - lastSent >= 0.005 || p >= 1 else { return }
+                            lastSent = overall
+                            Task { @MainActor in
+                                model.updateProgress(overall, flag: flag)
+                                if p > 0 { model.setStage(label, flag: flag) }
+                            }
+                        },
+                        isCancelled: { flag.isCancelled })
+                    guard let image = filled.makeCGImage() else { continue }
+                    let info = GenerationInfo(id: UUID(), date: Date(), width: W, height: H, smart: smart,
+                                              style: job.style, seed: job.seed, favorite: false)
+                    if let key { try? HistoryStore.saveImage(image, key: key, id: info.id) }
+                    let thumb = ImageFiles.thumbnail(of: image)
+                    await model.add(Generation(info: info, thumbnail: thumb), image: image,
+                                    selectIt: i == 0, flag: flag)
+                }
             } catch {
-                outcome = .failure(error)
+                failure = error
             }
-            await model.finish(outcome, flag: flag)
+            await model.finish(failure, flag: flag)
         }
+    }
+
+    private func add(_ g: Generation, image: CGImage, selectIt: Bool, flag: CancelFlag) {
+        guard cancelFlag === flag else { return }
+        generations.append(g)
+        imageCache[g.id] = image
+        if showFavoritesOnly { showFavoritesOnly = false }
+        if selectIt { selectedID = g.id }
+        persistIndex()
     }
 
     private func setStage(_ text: String, flag: CancelFlag) {
@@ -198,17 +342,11 @@ final class AppModel: ObservableObject {
         progress = p
     }
 
-    private func finish(_ outcome: Result<CGImage?, Error>, flag: CancelFlag) {
+    private func finish(_ error: Error?, flag: CancelFlag) {
         guard cancelFlag === flag else { return }
         isProcessing = false
         cancelFlag = nil
-        switch outcome {
-        case .success(let img):
-            result = img
-            if img == nil { errorMessage = "Не вдалося створити зображення." }
-        case .failure(let error):
-            if !(error is OutpaintCancelled) { errorMessage = error.localizedDescription }
-        }
+        if let error, !(error is OutpaintCancelled) { errorMessage = error.localizedDescription }
     }
 
     func cancel() {

@@ -5,8 +5,61 @@ import ResizerCore
 import UniformTypeIdentifiers
 
 enum ImageFiles {
-    /// Loads an image honouring its EXIF orientation.
-    static func load(url: URL) -> CGImage? {
+    /// File types offered in the Open panel.
+    static var openableTypes: [UTType] {
+        var types: [UTType] = [.image]
+        for ext in ["psd", "psb"] {
+            if let t = UTType(filenameExtension: ext) { types.append(t) }
+        }
+        return types
+    }
+
+    /// Loads an image; Photoshop documents go through ImageIO first and fall
+    /// back to the built-in PSD/PSB reader (large documents, 16/32-bit, files
+    /// saved without "Maximize Compatibility").
+    static func load(url: URL) throws -> CGImage {
+        let ext = url.pathExtension.lowercased()
+        if ext == "psd" || ext == "psb" {
+            if ext == "psd", let img = loadWithImageIO(url: url), !looksBlank(img) { return img }
+            let data = try Data(contentsOf: url, options: .mappedIfSafe)
+            if PSDReader.isPSD(data) {
+                let psd = try PSDReader.read(data)
+                if let img = makeCGImage(psd) { return img }
+            }
+        }
+        if let img = loadWithImageIO(url: url) { return img }
+        throw NSError(domain: "Resizer", code: 4,
+                      userInfo: [NSLocalizedDescriptionKey: "Формат файлу «\(url.lastPathComponent)» не підтримується."])
+    }
+
+    static func makeCGImage(_ psd: PSDImage) -> CGImage? {
+        guard let provider = CGDataProvider(data: Data(psd.rgba) as CFData) else { return nil }
+        return CGImage(width: psd.width, height: psd.height, bitsPerComponent: 8, bitsPerPixel: 32,
+                       bytesPerRow: psd.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    }
+
+    /// True if a small rendition of the image is a single flat colour.
+    static func looksBlank(_ image: CGImage) -> Bool {
+        let n = 32
+        var px = [UInt8](repeating: 0, count: n * n * 4)
+        let ok: Bool = px.withUnsafeMutableBytes { buf in
+            guard let ctx = CGContext(data: buf.baseAddress, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: n, height: n))
+            return true
+        }
+        guard ok else { return false }
+        for i in stride(from: 4, to: px.count, by: 4) where px[i] != px[0] || px[i + 1] != px[1] || px[i + 2] != px[2] {
+            return false
+        }
+        return true
+    }
+
+    /// Loads an image with ImageIO, honouring its EXIF orientation.
+    static func loadWithImageIO(url: URL) -> CGImage? {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         guard let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else {
             return CGImageSourceCreateImageAtIndex(src, 0, nil)
