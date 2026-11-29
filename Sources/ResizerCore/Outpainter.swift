@@ -529,8 +529,8 @@ public enum Outpainter {
                         for t32 in targets {
                             let t = Int(t32)
                             let s = Int(nnf[t])
-                            let wt: Float = percentile == nil ? 1 : expf(-dist[t] / (2 * sigma2))
-                            if wt <= 0 { continue }
+                            // Floor keeps every pixel covered and avoids denormal sums.
+                            let wt: Float = percentile == nil ? 1 : max(expf(-dist[t] / (2 * sigma2)), 1e-6)
                             for dy in -R...R {
                                 for dx in -R...R {
                                     let p = t + dy * w + dx
@@ -544,10 +544,10 @@ public enum Outpainter {
                             }
                         }
                         for p in 0..<(w * h) where hole[p] && wsum[p] > 0 {
-                            let inv = 1 / wsum[p]
-                            im[3 * p] = acc[3 * p] * inv
-                            im[3 * p + 1] = acc[3 * p + 1] * inv
-                            im[3 * p + 2] = acc[3 * p + 2] * inv
+                            let ws = wsum[p]
+                            im[3 * p] = acc[3 * p] / ws
+                            im[3 * p + 1] = acc[3 * p + 1] / ws
+                            im[3 * p + 2] = acc[3 * p + 2] / ws
                         }
                     }
                 }
