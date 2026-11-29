@@ -45,6 +45,21 @@ enum SelfTest {
         } else {
             log("LaMa model is not bundled")
         }
+        if Upscaler.shared.isAvailable {
+            do {
+                let start = Date()
+                let small = RGBImage(width: 40, height: 30, fill: (30, 120, 220))
+                let up = try Upscaler.shared.upscale(small, factor: 2)
+                let p = up.pixel(x: 40, y: 30)
+                log("upscale ok in \(String(format: "%.2f", Date().timeIntervalSince(start))) s, \(up.width)x\(up.height), centre = \(p)")
+                if up.width != 80 || up.height != 60 || abs(p.2 - 220) > 25 { log("upscale looks wrong"); ok = false }
+            } catch {
+                log("upscale failed: \(error)")
+                ok = false
+            }
+        } else {
+            log("Real-ESRGAN model is not bundled")
+        }
         do {
             let start = Date()
             var provider: Outpainter.GuideProvider? = nil

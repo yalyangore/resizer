@@ -24,6 +24,14 @@ cp "$BIN_DIR/$APP_NAME" "$APP/Contents/MacOS/$APP_NAME"
 sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/$BUILD/" Resources/Info.plist > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
+if [[ -d Models/RealESRGAN.mlmodelc ]]; then
+  echo "==> Bundling Real-ESRGAN model"
+  cp -R Models/RealESRGAN.mlmodelc "$APP/Contents/Resources/"
+elif [[ "${REQUIRE_MODEL:-0}" == "1" ]]; then
+  echo "error: Models/RealESRGAN.mlmodelc is missing (run scripts/prepare_model.sh)" >&2
+  exit 1
+fi
+
 if [[ -d Models/LaMa.mlmodelc ]]; then
   echo "==> Bundling LaMa model"
   cp -R Models/LaMa.mlmodelc "$APP/Contents/Resources/"

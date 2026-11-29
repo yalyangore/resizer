@@ -31,14 +31,14 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cache LaMa model
+      - name: Cache Core ML models
         id: model-cache
         uses: actions/cache@v4
         with:
           path: Models
-          key: lama-coreml-${{ hashFiles('scripts/convert_lama.py', 'scripts/prepare_model.sh') }}
+          key: models-coreml-${{ hashFiles('scripts/convert_lama.py', 'scripts/convert_esrgan.py', 'scripts/prepare_model.sh') }}
 
-      - name: Prepare LaMa model (download, convert, validate, compile)
+      - name: Prepare models (download, convert, validate, compile)
         if: steps.model-cache.outputs.cache-hit != 'true'
         run: PYTHON=python3.12 scripts/prepare_model.sh
 

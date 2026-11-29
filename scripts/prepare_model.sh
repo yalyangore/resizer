@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Downloads big-lama (LaMa, Apache-2.0), converts it to Core ML and compiles it
-# to Models/LaMa.mlmodelc, which build_dmg.sh bundles into the app.
+# Downloads big-lama (LaMa, Apache-2.0) and Real-ESRGAN x4plus (BSD-3-Clause),
+# converts them to Core ML and compiles them into Models/, which build_dmg.sh
+# bundles into the app.
 # Requires macOS with Xcode command line tools and python3 (3.10-3.12).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 OUT="Models/LaMa.mlmodelc"
-if [[ -d "$OUT" ]]; then echo "==> $OUT already exists"; exit 0; fi
+ESR_OUT="Models/RealESRGAN.mlmodelc"
+if [[ -d "$OUT" && -d "$ESR_OUT" ]]; then echo "==> models already exist"; exit 0; fi
 
 WORK="build/model"
 mkdir -p "$WORK" Models
@@ -21,9 +23,20 @@ PY="${PYTHON:-python3}"
 "$WORK/venv/bin/pip" install -q --upgrade pip
 "$WORK/venv/bin/pip" install -q "torch==2.5.0" "coremltools==8.3.0" "numpy<2.3"
 
-echo "==> Converting to Core ML"
-"$WORK/venv/bin/python" scripts/convert_lama.py "$CKPT" "$WORK/LaMa.mlpackage" --size 256
+if [[ ! -d "$OUT" ]]; then
+  echo "==> Converting LaMa to Core ML"
+  "$WORK/venv/bin/python" scripts/convert_lama.py "$CKPT" "$WORK/LaMa.mlpackage" --size 256
+  xcrun coremlcompiler compile "$WORK/LaMa.mlpackage" Models/
+fi
 
-echo "==> Compiling"
-xcrun coremlcompiler compile "$WORK/LaMa.mlpackage" Models/
-ls -la "$OUT"
+if [[ ! -d "$ESR_OUT" ]]; then
+  ESR="$WORK/RealESRGAN_x4plus.pth"
+  if [[ ! -f "$ESR" ]]; then
+    echo "==> Downloading Real-ESRGAN x4plus"
+    curl -fL --retry 3 -o "$ESR" https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth
+  fi
+  echo "==> Converting Real-ESRGAN to Core ML"
+  "$WORK/venv/bin/python" scripts/convert_esrgan.py "$ESR" "$WORK/RealESRGAN.mlpackage" --tile 256
+  xcrun coremlcompiler compile "$WORK/RealESRGAN.mlpackage" Models/
+fi
+ls -la Models
