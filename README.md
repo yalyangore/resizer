@@ -38,6 +38,20 @@
 xattr -dr com.apple.quarantine /Applications/Resizer.app
 ```
 
+## Підпис і нотаризація (Developer ID)
+
+Без них macOS при першому запуску попереджає про невідомого розробника. Збирання підписує й нотаризує DMG автоматично, якщо в репозиторії (Settings → Secrets and variables → Actions) є такі секрети:
+
+| Секрет | Що це |
+|---|---|
+| `MACOS_CERTIFICATE_P12` | сертифікат **Developer ID Application** з приватним ключем, експортований у `.p12` і закодований у base64 |
+| `MACOS_CERTIFICATE_PASSWORD` | пароль, заданий під час експорту `.p12` |
+| `NOTARY_KEY_P8` | ключ App Store Connect API (`AuthKey_XXXX.p8`) у base64 |
+| `NOTARY_KEY_ID` | Key ID цього ключа |
+| `NOTARY_ISSUER_ID` | Issuer ID (на сторінці ключів App Store Connect) |
+
+Без секретів застосунок підписується ad-hoc, як раніше. Підписаний Resizer приймає оновлення лише з підписом тієї самої команди (Team ID).
+
 ## Збирання
 
 DMG збирається автоматично в GitHub Actions (`.github/workflows/build-dmg.yml`) при кожному push. Готовий файл лежить в артефактах запуску. Якщо запушити тег `v1.2.3`, буде створено реліз із DMG.

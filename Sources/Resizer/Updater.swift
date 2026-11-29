@@ -212,8 +212,29 @@ final class Updater: ObservableObject {
         if got != expectedVersion {
             throw UpdateError("Версія в DMG (\(got)) не збігається з релізом (\(expectedVersion)).")
         }
+        // A Developer ID–signed Resizer only accepts updates signed by the same team.
+        if let myTeam = teamIdentifier(of: Bundle.main.bundleURL) {
+            do {
+                try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", staged.path])
+            } catch {
+                throw UpdateError("Підпис оновлення недійсний.")
+            }
+            guard teamIdentifier(of: staged) == myTeam else {
+                throw UpdateError("Оновлення підписане іншим розробником — встановлення скасовано.")
+            }
+        }
         _ = try? run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", staged.path])
         return staged
+    }
+
+    /// Team ID from the code signature, or nil for ad-hoc/unsigned bundles.
+    nonisolated static func teamIdentifier(of url: URL) -> String? {
+        guard let out = try? run("/usr/bin/codesign", ["-dv", url.path]) else { return nil }
+        for line in out.split(separator: "\n") where line.hasPrefix("TeamIdentifier=") {
+            let value = line.dropFirst("TeamIdentifier=".count).trimmingCharacters(in: .whitespaces)
+            return value == "not set" || value.isEmpty ? nil : value
+        }
+        return nil
     }
 
     /// Starts a helper script that waits for this process to exit, swaps the

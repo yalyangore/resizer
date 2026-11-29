@@ -45,9 +45,16 @@ done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 rm -rf "$ICONSET"
 
-echo "==> Signing (ad-hoc)"
-codesign --force --deep --sign - --options runtime "$APP"
-codesign --verify --verbose=2 "$APP"
+# Signing: Developer ID when SIGN_IDENTITY is set (e.g. "Developer ID Application: Name (TEAMID)"),
+# otherwise ad-hoc (the app then needs right-click > Open on first launch).
+if [[ -n "${SIGN_IDENTITY:-}" ]]; then
+  echo "==> Signing with $SIGN_IDENTITY"
+  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
+else
+  echo "==> Signing (ad-hoc)"
+  codesign --force --deep --sign - --options runtime "$APP"
+fi
+codesign --verify --strict --verbose=2 "$APP"
 lipo -info "$APP/Contents/MacOS/$APP_NAME"
 
 echo "==> Creating $DMG"
@@ -60,5 +67,20 @@ SIZE_MB=$(( $(du -sm "$STAGING" | cut -f1) * 12 / 10 + 20 ))
 hdiutil create -volname "$APP_NAME" -srcfolder "$STAGING" -fs HFS+ -size "${SIZE_MB}m" -ov -format UDZO "$DMG"
 rm -rf "$STAGING"
 hdiutil verify "$DMG"
+
+if [[ -n "${SIGN_IDENTITY:-}" ]]; then
+  codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG"
+fi
+
+# Notarization: needs an App Store Connect API key (NOTARY_KEY_PATH to the .p8,
+# NOTARY_KEY_ID, NOTARY_ISSUER_ID) and a Developer ID signature.
+if [[ -n "${SIGN_IDENTITY:-}" && -n "${NOTARY_KEY_PATH:-}" ]]; then
+  echo "==> Notarizing (this takes a few minutes)"
+  xcrun notarytool submit "$DMG" --key "$NOTARY_KEY_PATH" --key-id "$NOTARY_KEY_ID" \
+    --issuer "$NOTARY_ISSUER_ID" --wait --timeout 30m
+  xcrun stapler staple "$DMG"
+  xcrun stapler validate "$DMG"
+  spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
+fi
 
 echo "==> Done: $DMG"
