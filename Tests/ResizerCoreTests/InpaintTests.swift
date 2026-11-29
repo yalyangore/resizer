@@ -156,6 +156,32 @@ final class CompositeTests: XCTestCase {
         XCTAssertEqual(out.pixel(x: 10, y: 50).0, base.pixel(x: 10, y: 50).0)
     }
 
+    /// A tone step between the original and the generated content right at the
+    /// border must disappear (Poisson blending), while known pixels deeper in stay exact.
+    func testCompositeRemovesSeamStep() {
+        let w = 80, h = 40
+        var base = RGBImage(width: w, height: h)
+        var fill = RGBImage(width: w, height: h)
+        var hole = [Bool](repeating: false, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let v = Float(60 + 2 * min(x, 39))
+                if x >= 40 {
+                    hole[y * w + x] = true
+                    fill.setPixel(x: x, y: y, (120, 120, 120))    // generated: darker than the border
+                } else {
+                    base.setPixel(x: x, y: y, (v, v, v))
+                    fill.setPixel(x: x, y: y, (v, v, v))
+                }
+            }
+        }
+        let out = MaskOps.composite(base: base, fill: fill, hole: hole)
+        let border = out.pixel(x: 39, y: 20).0
+        let inside = out.pixel(x: 40, y: 20).0
+        XCTAssertLessThan(abs(inside - border), 6, "no visible step at the border (\(border) vs \(inside))")
+        XCTAssertEqual(out.pixel(x: 5, y: 20).0, base.pixel(x: 5, y: 20).0)
+    }
+
     func testCanvasPlacement() {
         let src = RGBImage(width: 2, height: 2, fill: (9, 9, 9))
         let (img, hole) = Outpainter.canvas(source: src, width: 4, height: 3, originX: 1, originY: 1)

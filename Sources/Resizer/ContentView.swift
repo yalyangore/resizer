@@ -387,11 +387,25 @@ private struct PreviewArea: View {
                 if compare {
                     beforeView(source: source, scale: scale, size: size)
                         .mask(alignment: .leading) {
-                            Rectangle().frame(width: size.width * split)
+                            Rectangle().frame(width: max(0, size.width * split))
                         }
                     divider(size: size)
+                    // Corner labels.
+                    HStack {
+                        compareLabel("До")
+                        Spacer()
+                        compareLabel("Після")
+                    }
+                    .padding(10)
+                    .frame(width: size.width)
+                    .allowsHitTesting(false)
                 }
             }
+            .coordinateSpace(name: "compare")
+            .contentShape(Rectangle())
+            // While comparing, dragging anywhere on the image moves the divider.
+            .gesture(compare ? DragGesture(minimumDistance: 0, coordinateSpace: .named("compare"))
+                .onChanged { g in split = min(1, max(0, g.location.x / size.width)) } : nil)
         } else if model.mode == .fill {
             MaskCanvas(mask: model.mask, source: source, scale: scale)
         } else {
@@ -426,28 +440,22 @@ private struct PreviewArea: View {
 
     private func divider(size: CGSize) -> some View {
         ZStack {
-            Rectangle().fill(Color.white).frame(width: 2).shadow(radius: 2)
-            Circle().fill(Color.white).frame(width: 28, height: 28).shadow(radius: 3)
+            Rectangle().fill(Color.white).frame(width: 2).shadow(color: .black.opacity(0.4), radius: 2)
+            Circle().fill(Color.white).frame(width: 30, height: 30).shadow(color: .black.opacity(0.35), radius: 3)
                 .overlay(Image(systemName: "arrow.left.and.right").font(.system(size: 12, weight: .bold)).foregroundStyle(.black))
-            VStack {
-                HStack {
-                    Text("До").font(.caption.bold()).padding(4).background(.black.opacity(0.5)).foregroundStyle(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 4)).offset(x: -24)
-                    Text("Після").font(.caption.bold()).padding(4).background(.black.opacity(0.5)).foregroundStyle(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 4)).offset(x: 30)
-                }
-                .padding(.top, 8)
-                Spacer()
-            }
         }
-        .frame(width: 60, height: size.height)
-        .contentShape(Rectangle())
-        .offset(x: size.width * split - 30)
-        .gesture(DragGesture(minimumDistance: 0).onChanged { g in
-            // Location is relative to the handle; convert to the image.
-            let x = size.width * split - 30 + g.location.x
-            split = min(1, max(0, x / size.width))
-        })
+        .frame(width: 30, height: size.height)
+        .position(x: size.width * split, y: size.height / 2)
+        .allowsHitTesting(false)   // the whole image handles the drag
+    }
+
+    private func compareLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.caption.bold())
+            .fixedSize()
+            .padding(.horizontal, 6).padding(.vertical, 3)
+            .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 4))
+            .foregroundStyle(.white)
     }
 
     private func zoomControls(fit: CGFloat) -> some View {
