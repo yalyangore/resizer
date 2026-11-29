@@ -72,9 +72,11 @@ enum FluxClient {
         var errorDescription: String? { message }
     }
 
-    /// BFL moderation strictness: 0 = strictest ... 5+ = most permissive the
-    /// endpoints accept (default on the service is 2).
-    static let safetyTolerance = 5
+    /// BFL moderation strictness: 0 = strictest, 6 = most permissive (the
+    /// service default is 2). Moderation cannot be switched off from a client;
+    /// endpoints that only accept up to 5 are retried with 5.
+    static let safetyTolerance = 6
+    static let safetyToleranceFallback = 5
     /// Extra attempts with a new seed when the result is moderated.
     static let moderationRetries = 2
 
@@ -212,7 +214,15 @@ enum FluxClient {
 
         status("FLUX: надсилаю зображення…")
         progress(0.03)
-        let (data, response) = try await URLSession.shared.data(for: request)
+        var (data, response) = try await URLSession.shared.data(for: request)
+        if (response as? HTTPURLResponse)?.statusCode == 422,
+           let text = String(data: data, encoding: .utf8), text.contains("safety_tolerance"),
+           var retryBody = (try? JSONSerialization.jsonObject(with: request.httpBody ?? Data())) as? [String: Any] {
+            // This endpoint accepts a lower maximum.
+            retryBody["safety_tolerance"] = safetyToleranceFallback
+            request.httpBody = try JSONSerialization.data(withJSONObject: retryBody)
+            (data, response) = try await URLSession.shared.data(for: request)
+        }
         progress(0.12)
         try check(response, data)
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
