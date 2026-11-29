@@ -88,7 +88,12 @@ final class AppModel: ObservableObject {
         didSet { UserDefaults.standard.set(fluxModel.rawValue, forKey: "fluxModel") }
     }
     /// The model a run will actually use in the current mode.
-    var effectiveFluxModel: FluxModel { fluxModel.supports(fill: mode == .fill) ? fluxModel : .flux2 }
+    var effectiveFluxModel: FluxModel {
+        fluxModel.supports(fill: mode == .fill || hasTransparency) ? fluxModel : .flux2
+    }
+    /// Transparent / semi-transparent pixels of the source (source size), filled too.
+    private(set) var transparentMask: [Bool]?
+    @Published private(set) var hasTransparency = false
     /// Optional description of what should appear (FLUX only).
     @Published var prompt: String = ""
     var fluxReady: Bool { FluxAccounts.shared.isSignedIn }
@@ -121,7 +126,7 @@ final class AppModel: ObservableObject {
     var sourceSize: (w: Int, h: Int) { (source?.width ?? 0, source?.height ?? 0) }
     var canRun: Bool {
         guard source != nil, !isProcessing else { return false }
-        return mode == .fill ? !mask.isEmpty : (targetWidth > 0 && targetHeight > 0)
+        return mode == .fill ? (!mask.isEmpty || hasTransparency) : (targetWidth > 0 && targetHeight > 0)
     }
     var selectedInfo: GenerationInfo? { generations.first { $0.id == selectedID }?.info }
     var visibleGenerations: [Generation] {
@@ -160,6 +165,8 @@ final class AppModel: ObservableObject {
         targetWidth = img.width
         targetHeight = img.height
         applyPreset(AspectPreset.all[3])
+        transparentMask = ImageFiles.transparency(of: img)
+        hasTransparency = transparentMask != nil
         mask.reset(width: img.width, height: img.height)
         // Images with black/transparent margins: start with those selected.
         mask.selectBorderBackground(of: img, threshold: 6)
@@ -302,8 +309,18 @@ final class AppModel: ObservableObject {
         let fluxAccountID = FluxAccounts.shared.activeID
         let promptText = prompt
         let fill = mode == .fill
-        let fillHole: [Bool]? = fill ? mask.hole : nil
+        let alpha = transparentMask
+        var fillHole: [Bool]? = nil
+        if fill {
+            var h = mask.hole
+            if let alpha { for i in 0..<h.count where alpha[i] { h[i] = true } }
+            fillHole = h
+        }
         let rect = fill ? CGRect(x: 0, y: 0, width: source.width, height: source.height) : placement
+        // Expand mode: transparent pixels of the placed original are filled as well.
+        let expandAlpha: [Bool]? = (!fill && alpha != nil)
+            ? MaskOps.resample(alpha!, w: source.width, h: source.height, toW: Int(rect.width), toH: Int(rect.height))
+            : nil
         let W = fill ? source.width : targetWidth, H = fill ? source.height : targetHeight
         guard W <= 20000, H <= 20000 else {
             errorMessage = "Максимальний розмір — 20000 × 20000 пікселів."
@@ -364,13 +381,27 @@ final class AppModel: ObservableObject {
                             if p > 0 { model.setStage(label, flag: flag) }
                         }
                     }
+                    // Canvas + mask for everything that is not a plain expansion.
+                    var maskedCanvas: (image: RGBImage, hole: [Bool])? = fillHole.map { (image: rgb, hole: $0) }
+                    if let ea = expandAlpha {
+                        var c = Outpainter.canvas(source: rgb, width: W, height: H,
+                                                  originX: Int(rect.minX), originY: Int(rect.minY))
+                        let rw = Int(rect.width), ox = Int(rect.minX), oy = Int(rect.minY)
+                        for y in 0..<Int(rect.height) {
+                            for x in 0..<rw where ea[y * rw + x] {
+                                let cx = ox + x, cy = oy + y
+                                if cx >= 0 && cx < W && cy >= 0 && cy < H { c.hole[cy * W + cx] = true }
+                            }
+                        }
+                        maskedCanvas = c
+                    }
                     let filled: RGBImage
                     if useFlux {
                         let canvas: RGBImage
                         let hole: [Bool]
-                        if let fillHole {
-                            canvas = rgb
-                            hole = fillHole
+                        if let mc = maskedCanvas {
+                            canvas = mc.image
+                            hole = mc.hole
                         } else {
                             let c = Outpainter.canvas(source: rgb, width: W, height: H,
                                                       originX: Int(rect.minX), originY: Int(rect.minY))
@@ -380,7 +411,7 @@ final class AppModel: ObservableObject {
                         await model.updateProgress(Double(i) / Double(n), flag: flag)
                         filled = try await FluxClient.generate(
                             model: fluxModelToUse, canvas: canvas, hole: hole,
-                            original: fillHole == nil ? rect : nil,
+                            original: maskedCanvas == nil ? rect : nil,
                             prompt: promptText, seed: job.seed, apiKey: fluxKey,
                             isCancelled: { flag.isCancelled },
                             status: { text in
@@ -388,9 +419,9 @@ final class AppModel: ObservableObject {
                                 Task { @MainActor in model.setStage(t, flag: flag) }
                             })
                         report(1)
-                    } else if let fillHole {
+                    } else if let mc = maskedCanvas {
                         filled = try Outpainter.inpaint(
-                            image: rgb, hole: fillHole, options: options, guide: guideProvider,
+                            image: mc.image, hole: mc.hole, options: options, guide: guideProvider,
                             progress: report, isCancelled: { flag.isCancelled })
                     } else {
                         filled = try Outpainter.outpaint(

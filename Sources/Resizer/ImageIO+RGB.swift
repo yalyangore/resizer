@@ -40,6 +40,31 @@ enum ImageFiles {
                        provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
 
+    /// Pixels that are not fully opaque (alpha < 250), or nil if there are none.
+    static func transparency(of image: CGImage) -> [Bool]? {
+        switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast: return nil
+        default: break
+        }
+        let w = image.width, h = image.height
+        var px = [UInt8](repeating: 0, count: w * h * 4)
+        let ok: Bool = px.withUnsafeMutableBytes { buf in
+            guard let ctx = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard ok else { return nil }
+        var mask = [Bool](repeating: false, count: w * h)
+        var any = false
+        for i in 0..<(w * h) where px[4 * i + 3] < 250 {
+            mask[i] = true
+            any = true
+        }
+        return any ? mask : nil
+    }
+
     /// True if a small rendition of the image is a single flat colour.
     static func looksBlank(_ image: CGImage) -> Bool {
         let n = 32

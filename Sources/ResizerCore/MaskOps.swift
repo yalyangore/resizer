@@ -45,7 +45,7 @@ public enum MaskOps {
         return out
     }
 
-    /// Black (max channel <= `threshold`) or transparent (alpha < 16) border areas
+    /// Black (max channel <= `threshold`) or transparent / semi-transparent (alpha < 250) border areas
     /// of straight RGBA8 pixels, grown by `grow` pixels to cover soft edges.
     public static func borderBackground(rgba: [UInt8], w: Int, h: Int,
                                         threshold: UInt8 = 16, grow: Int = 2) -> [Bool] {
@@ -53,7 +53,7 @@ public enum MaskOps {
         var cand = [Bool](repeating: false, count: w * h)
         for i in 0..<(w * h) {
             let r = rgba[4 * i], g = rgba[4 * i + 1], b = rgba[4 * i + 2], a = rgba[4 * i + 3]
-            cand[i] = a < 16 || max(r, g, b) <= threshold
+            cand[i] = a < 250 || max(r, g, b) <= threshold
         }
         return dilate(connectedToBorder(cand, w: w, h: h), w: w, h: h, radius: grow)
     }

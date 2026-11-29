@@ -131,7 +131,9 @@ private struct Sidebar: View {
                             .labelsHidden()
                             .help(FluxModel.allCases.map { "\($0.name): \($0.help)" }.joined(separator: "\n"))
                             if model.effectiveFluxModel != model.fluxModel {
-                                Text("Outpainting лише розширює полотно — для заповнення області буде використано FLUX.2.")
+                                Text(model.mode == .fill
+                                     ? "Outpainting лише розширює полотно — для заповнення області буде використано FLUX.2."
+                                     : "У зображенні є прозорі ділянки — Outpainting їх не заповнює, тому буде використано FLUX.2.")
                                     .font(.caption).foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                             } else {
