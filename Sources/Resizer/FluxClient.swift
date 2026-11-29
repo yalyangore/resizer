@@ -79,7 +79,8 @@ enum FluxClient {
                          prompt: String, seed: UInt64, apiKey: String?, erase: Bool = false, fast: Bool = false,
                          newScene: Bool = false,
                          isCancelled: @escaping () -> Bool,
-                         status: @escaping (String) -> Void) async throws -> RGBImage {
+                         status: @escaping (String) -> Void,
+                         progress: @escaping (Double) -> Void = { _ in }) async throws -> RGBImage {
         guard let key = apiKey, !key.isEmpty else {
             throw Failure(message: "Увійдіть в акаунт FLUX — іконка 👤 внизу панелі.")
         }
@@ -107,7 +108,7 @@ enum FluxClient {
                 "seed": Int(seed % 2_147_483_647),
                 "output_format": "png",
             ]
-            let result = try await run(endpoint: endpoint, body: body, key: key, isCancelled: isCancelled, status: status)
+            let result = try await run(endpoint: endpoint, body: body, key: key, isCancelled: isCancelled, status: status, progress: progress)
             return MaskOps.composite(base: canvas, fill: result, hole: hole)
         }
         switch model {
@@ -155,15 +156,19 @@ enum FluxClient {
             ]
         }
 
-        let result = try await run(endpoint: endpoint, body: body, key: key, isCancelled: isCancelled, status: status)
+        let result = try await run(endpoint: endpoint, body: body, key: key, isCancelled: isCancelled, status: status, progress: progress)
         // Original pixels stay exact; tone along the border is matched.
         return MaskOps.composite(base: canvas, fill: result, hole: hole)
     }
 
     /// Submits a job, polls until it is ready and downloads the image.
+    /// Typical generation time used for the progress estimate (seconds).
+    static let typicalSeconds = 18.0
+
     private static func run(endpoint: URL, body: [String: Any], key: String,
                             isCancelled: @escaping () -> Bool,
-                            status: @escaping (String) -> Void) async throws -> RGBImage {
+                            status: @escaping (String) -> Void,
+                            progress: @escaping (Double) -> Void) async throws -> RGBImage {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -173,7 +178,9 @@ enum FluxClient {
         request.timeoutInterval = 120
 
         status("FLUX: надсилаю зображення…")
+        progress(0.03)
         let (data, response) = try await URLSession.shared.data(for: request)
+        progress(0.12)
         try check(response, data)
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw Failure(message: "FLUX повернув неочікувану відповідь.")
@@ -189,6 +196,7 @@ enum FluxClient {
         }
 
         status("FLUX: генерація…")
+        let started = Date()
         let deadline = Date().addingTimeInterval(300)
         var sampleURL: URL?
         while sampleURL == nil {
@@ -204,6 +212,14 @@ enum FluxClient {
             try check(presp, pdata)
             guard let pj = try JSONSerialization.jsonObject(with: pdata) as? [String: Any] else { continue }
             let state = (pj["status"] as? String) ?? ""
+            // The service rarely reports progress; estimate it from the elapsed time.
+            let elapsed = Date().timeIntervalSince(started)
+            var p = 1 - exp(-elapsed / (typicalSeconds / 2))
+            if let reported = pj["progress"] as? Double, reported > 0 { p = max(p * 0.5, min(1, reported)) }
+            progress(0.12 + 0.78 * min(0.98, p))
+            if state != "Ready" {
+                status(state == "Pending" || state.isEmpty ? "FLUX: генерація… \(Int(elapsed)) с" : "FLUX: \(state.lowercased())… \(Int(elapsed)) с")
+            }
             switch state {
             case "Ready":
                 if let result = pj["result"] as? [String: Any], let sample = result["sample"] as? String {
@@ -223,6 +239,7 @@ enum FluxClient {
         }
 
         status("FLUX: завантажую результат…")
+        progress(0.92)
         guard let url = sampleURL else { throw Failure(message: "FLUX не повернув зображення.") }
         let (imgData, imgResp) = try await URLSession.shared.data(from: url)
         try check(imgResp, imgData)
@@ -231,6 +248,7 @@ enum FluxClient {
               let result = RGBImage(cgImage: cg, width: cg.width, height: cg.height) else {
             throw Failure(message: "Не вдалося прочитати зображення від FLUX.")
         }
+        progress(0.97)
         return result
     }
 

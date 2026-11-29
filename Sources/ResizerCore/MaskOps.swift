@@ -169,8 +169,11 @@ public enum MaskOps {
         var out = base
         for i in 0..<n {
             if hole[i] {
+                // Full correction at the border, fading out deeper in the new area.
+                let k = max(0, 1 - intoHole[i] / fadePx)
+                let kk = k * k * (3 - 2 * k)
                 for c in 0..<3 {
-                    out.pixels[3 * i + c] = max(0, min(255, f.pixels[3 * i + c] + field[3 * i + c]))
+                    out.pixels[3 * i + c] = max(0, min(255, f.pixels[3 * i + c] + field[3 * i + c] * kk))
                 }
             } else if toHole[i] <= wideFeather {
                 var g = (Float(0), Float(0), Float(0))
@@ -194,7 +197,6 @@ public enum MaskOps {
                 out.pixels[3 * i + 2] = g.2 * a + base.pixels[3 * i + 2] * (1 - a)
             }
         }
-        _ = fadePx
         return out
     }
 
@@ -231,9 +233,15 @@ public enum MaskOps {
                 }
                 guard k > 0 else { continue }
                 let fk = Float(k)
-                sum[3 * g] += m.0 / fk - fill.pixels[3 * i]
-                sum[3 * g + 1] += m.1 / fk - fill.pixels[3 * i + 1]
-                sum[3 * g + 2] += m.2 / fk - fill.pixels[3 * i + 2]
+                let d0 = m.0 / fk - fill.pixels[3 * i]
+                let d1 = m.1 / fk - fill.pixels[3 * i + 1]
+                let d2 = m.2 / fk - fill.pixels[3 * i + 2]
+                // A big difference means different objects meet here, not a tone
+                // shift: correcting it would just smear the original's colour.
+                if (abs(d0) + abs(d1) + abs(d2)) / 3 > 45 { continue }
+                sum[3 * g] += max(-30, min(30, d0))
+                sum[3 * g + 1] += max(-30, min(30, d1))
+                sum[3 * g + 2] += max(-30, min(30, d2))
                 cnt[g] += 1
             }
         }
@@ -242,7 +250,7 @@ public enum MaskOps {
         var fixed = [Bool](repeating: false, count: gw * gh)
         var free = [Bool](repeating: false, count: gw * gh)
         for g in 0..<(gw * gh) {
-            if cnt[g] > 0 {
+            if cnt[g] >= 2 {
                 fixed[g] = true
                 for c in 0..<3 { value[3 * g + c] = max(-80, min(80, sum[3 * g + c] / Float(cnt[g]))) }
             } else if hasHole[g] {

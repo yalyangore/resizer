@@ -31,6 +31,19 @@ final class CancelFlag: @unchecked Sendable {
     var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return value }
 }
 
+/// Progress of several parallel jobs (0...1 each) → overall fraction.
+final class ProgressTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Double]
+    init(count: Int) { values = [Double](repeating: 0, count: max(1, count)) }
+    /// Stores job `i`'s progress (never going back) and returns the average.
+    func set(_ i: Int, _ p: Double) -> Double {
+        lock.lock(); defer { lock.unlock() }
+        if i < values.count { values[i] = max(values[i], min(1, p)) }
+        return values.reduce(0, +) / Double(values.count)
+    }
+}
+
 /// Computes the neural guide once and reuses it for every variant of a batch.
 final class GuideCache: @unchecked Sendable {
     private let lock = NSLock()
@@ -444,6 +457,7 @@ final class AppModel: ObservableObject {
                     let label = n > 1 ? "FLUX: генерую \(n) варіанти паралельно…" : "FLUX: генерація…"
                     await model.setStage(label, flag: flag)
                     await model.updateProgress(0.02, flag: flag)
+                    let tracker = ProgressTracker(count: n)
                     try await withThrowingTaskGroup(of: (Int, RGBImage).self) { group in
                         for (i, job) in jobs.enumerated() {
                             group.addTask {
@@ -454,7 +468,12 @@ final class AppModel: ObservableObject {
                                     erase: erase, fast: fast, newScene: newScene,
                                     isCancelled: { flag.isCancelled },
                                     status: { text in
-                                        if n == 1 { Task { @MainActor in model.setStage(text, flag: flag) } }
+                                        let t = n > 1 ? "\(text) (\(n) варіанти паралельно)" : text
+                                        if i == 0 { Task { @MainActor in model.setStage(t, flag: flag) } }
+                                    },
+                                    progress: { p in
+                                        let overall = tracker.set(i, p)
+                                        Task { @MainActor in model.updateProgress(overall, flag: flag) }
                                     })
                                 return (i, filled)
                             }
@@ -465,8 +484,9 @@ final class AppModel: ObservableObject {
                             done += 1
                             await store(filled, job: jobs[i], index: first ? 0 : i + 1)
                             first = false
-                            await model.updateProgress(Double(done) / Double(n), flag: flag)
-                            if n > 1 { await model.setStage("FLUX: готово \(done) з \(n)…", flag: flag) }
+                            let overall = tracker.set(i, 1)
+                            await model.updateProgress(overall, flag: flag)
+                            if n > 1 && done < n { await model.setStage("FLUX: готово \(done) з \(n)…", flag: flag) }
                         }
                     }
                 } else {
@@ -663,7 +683,7 @@ final class AppModel: ObservableObject {
 
     private func updateProgress(_ p: Double, flag: CancelFlag) {
         guard cancelFlag === flag else { return }
-        progress = p
+        progress = max(progress, p)
     }
 
     private func finish(_ error: Error?, flag: CancelFlag) {
