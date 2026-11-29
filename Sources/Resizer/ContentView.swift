@@ -1045,7 +1045,7 @@ struct SettingsView: View {
             } header: {
                 Text("Акаунти FLUX (Black Forest Labs)")
             } footer: {
-                Text("Платна генерація: ≈ $\(String(format: "%.2f", FluxClient.approxPricePerImage)) за зображення з балансу вибраного акаунта. Ключі зберігаються в Keychain цього Mac; «Вийти» видаляє ключ. Зображення надсилаються на api.bfl.ai лише коли обрано «FLUX (платно)» і натиснуто «Домалювати».")
+                Text("Платна генерація: ≈ $\(String(format: "%.2f", FluxClient.approxPricePerImage)) за зображення з балансу вибраного акаунта. Ключі зберігаються у файлі, доступному лише вашому користувачу macOS (~/Library/Application Support/Resizer); «Вийти» видаляє ключ. Зображення надсилаються на api.bfl.ai лише коли обрано «FLUX (платно)» і натиснуто «Домалювати».")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
