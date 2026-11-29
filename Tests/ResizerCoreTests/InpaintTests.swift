@@ -126,6 +126,36 @@ final class CompositeTests: XCTestCase {
         XCTAssertEqual(out.pixel(x: 63, y: 16).0, 100, accuracy: 4) // offset spreads over the hole
     }
 
+    /// A generator that brightens everything (including its copy of the original)
+    /// must be brought back to the original's tones.
+    func testCompositeUndoesGlobalBrightening() {
+        let w = 80, h = 60
+        var base = RGBImage(width: w, height: h)
+        var fill = RGBImage(width: w, height: h)
+        var hole = [Bool](repeating: false, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let v = Float(40 + (x * 3) % 120)            // texture 40...157
+                let inHole = y < 20
+                hole[y * w + x] = inHole
+                base.setPixel(x: x, y: y, inHole ? (0, 0, 0) : (v, v * 0.8, v * 0.5))
+                // Washed out: lighter and lower contrast.
+                fill.setPixel(x: x, y: y, (60 + v * 0.8, 60 + v * 0.8 * 0.8, 60 + v * 0.8 * 0.5))
+            }
+        }
+        let out = MaskOps.composite(base: base, fill: fill, hole: hole)
+        var err: Float = 0
+        for y in 0..<15 {
+            for x in 0..<w {
+                let v = Float(40 + (x * 3) % 120)
+                err += abs(out.pixel(x: x, y: y).0 - v)
+            }
+        }
+        XCTAssertLessThan(err / Float(15 * w), 4, "generated area should get the original's tones back")
+        // Deep inside the original nothing changes.
+        XCTAssertEqual(out.pixel(x: 10, y: 50).0, base.pixel(x: 10, y: 50).0)
+    }
+
     func testCanvasPlacement() {
         let src = RGBImage(width: 2, height: 2, fill: (9, 9, 9))
         let (img, hole) = Outpainter.canvas(source: src, width: 4, height: 3, originX: 1, originY: 1)

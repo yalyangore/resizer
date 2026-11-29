@@ -114,19 +114,50 @@ public enum MaskOps {
         return d
     }
 
-    /// Puts `fill` (any size; resized to `base`) into the hole of `base`.
-    /// Known pixels stay exact. Tone differences between the fill and the original
-    /// along the border are measured in a thin band of known pixels and spread
-    /// smoothly over the hole, so no seam shows.
-    public static func composite(base: RGBImage, fill: RGBImage, hole: [Bool], band: Int = 3, grid: Int = 8) -> RGBImage {
+    /// Puts `fill` (a generated full canvas, any size; resized to `base`) into the
+    /// hole of `base`:
+    /// 1. colour transfer: per-channel histogram matching fitted on the pixels both
+    ///    images share (the generator's rendition of the known area vs the
+    ///    original), so a generator that washes out or tints the picture is undone;
+    /// 2. a local offset that removes what is left of the tone step along the border
+    ///    and fades out over `fade` pixels;
+    /// 3. a cross-fade over `feather` pixels on the original's side of the border so
+    ///    no seam line shows. Pixels deeper than `feather` stay exact.
+    public static func composite(base: RGBImage, fill: RGBImage, hole: [Bool],
+                                 feather: Int? = nil, fade: Int? = nil,
+                                 band: Int = 3, grid: Int = 8) -> RGBImage {
         let w = base.width, h = base.height
         precondition(hole.count == w * h)
-        let f = (fill.width == w && fill.height == h) ? fill : fill.resized(width: w, height: h)
         guard hole.contains(true) else { return base }
+        var f = (fill.width == w && fill.height == h) ? fill : fill.resized(width: w, height: h)
+        let n = w * h
+        let featherPx = Float(feather ?? max(6, min(w, h) / 90))
+        let fadePx = Float(fade ?? max(24, min(w, h) / 12))
 
-        // Known pixels close to the hole.
-        let toHole = distanceIntoHole(hole.map { !$0 }, w: w, h: h)
-        // Per-cell average of (base - fill) over the band.
+        // 1. Histogram matching on shared (known) pixels.
+        if hole.contains(false) {
+            let step = max(1, (n - hole.filter { $0 }.count) / 400_000)
+            for c in 0..<3 {
+                var hf = [Double](repeating: 0, count: 256), hb = [Double](repeating: 0, count: 256)
+                var k = 0
+                for i in 0..<n where !hole[i] {
+                    k += 1
+                    if k % step != 0 { continue }
+                    hf[Int(max(0, min(255, f.pixels[3 * i + c].rounded())))] += 1
+                    hb[Int(max(0, min(255, base.pixels[3 * i + c].rounded())))] += 1
+                }
+                let lut = matchLUT(source: hf, target: hb)
+                for i in 0..<n {
+                    let v = max(0, min(255, f.pixels[3 * i + c]))
+                    let lo = Int(v), hi = min(255, lo + 1), t = v - Float(lo)
+                    f.pixels[3 * i + c] = lut[lo] * (1 - t) + lut[hi] * t
+                }
+            }
+        }
+
+        // 2. Local tone offset measured in a thin band of known pixels.
+        let toHole = distanceIntoHole(hole.map { !$0 }, w: w, h: h)   // known -> hole
+        let intoHole = distanceIntoHole(hole, w: w, h: h)             // hole -> known
         let gw = (w + grid - 1) / grid, gh = (h + grid - 1) / grid
         var sum = [Float](repeating: 0, count: gw * gh * 3)
         var cnt = [Int](repeating: 0, count: gw * gh)
@@ -142,19 +173,58 @@ public enum MaskOps {
         var offsets = [Float](repeating: 0, count: gw * gh * 3)
         var unknown = [Bool](repeating: true, count: gw * gh)
         for g in 0..<(gw * gh) where cnt[g] > 0 {
-            for c in 0..<3 { offsets[3 * g + c] = sum[3 * g + c] / Float(cnt[g]) }
+            for c in 0..<3 { offsets[3 * g + c] = max(-40, min(40, sum[3 * g + c] / Float(cnt[g]))) }
             unknown[g] = false
         }
-        var out = base
         if unknown.contains(false) {
             Outpainter.diffuseFill(&offsets, hole: unknown, w: gw, h: gh)
         }
         let field = RGBImage(width: gw, height: gh, pixels: offsets).resized(width: w, height: h)
-        for i in 0..<(w * h) where hole[i] {
-            for c in 0..<3 {
-                out.pixels[3 * i + c] = max(0, min(255, f.pixels[3 * i + c] + field.pixels[3 * i + c]))
+
+        var out = base
+        for i in 0..<n {
+            if hole[i] {
+                // Offset strongest at the border, gone after `fadePx`.
+                let k = max(0, 1 - intoHole[i] / fadePx)
+                for c in 0..<3 {
+                    out.pixels[3 * i + c] = max(0, min(255, f.pixels[3 * i + c] + field.pixels[3 * i + c] * k))
+                }
+            } else if toHole[i] <= featherPx {
+                // 3. Cross-fade on the original's side of the border.
+                let t = toHole[i] / (featherPx + 1)            // 0 at the border ... 1 inside
+                let s = t * t * (3 - 2 * t)                    // smoothstep
+                for c in 0..<3 {
+                    let g = max(0, min(255, f.pixels[3 * i + c] + field.pixels[3 * i + c]))
+                    out.pixels[3 * i + c] = g * (1 - s) + base.pixels[3 * i + c] * s
+                }
             }
         }
         return out
+    }
+
+    /// Lookup table mapping `source` values so their distribution matches `target`.
+    static func matchLUT(source: [Double], target: [Double]) -> [Float] {
+        let ts = source.reduce(0, +), tt = target.reduce(0, +)
+        guard ts > 0, tt > 0 else { return (0..<256).map { Float($0) } }
+        var cs = [Double](repeating: 0, count: 256), ct = [Double](repeating: 0, count: 256)
+        var acc = 0.0
+        for v in 0..<256 { acc += source[v]; cs[v] = acc / ts }
+        acc = 0
+        for v in 0..<256 { acc += target[v]; ct[v] = acc / tt }
+        var lut = [Float](repeating: 0, count: 256)
+        var j = 0
+        for v in 0..<256 {
+            // Middle of this source bin's quantile range.
+            let q = (cs[v] + (v > 0 ? cs[v - 1] : 0)) / 2
+            while j < 255 && ct[j] < q { j += 1 }
+            // Interpolate inside the target bin.
+            let lo = j > 0 ? ct[j - 1] : 0
+            let span = ct[j] - lo
+            let frac = span > 0 ? (q - lo) / span : 0.5
+            lut[v] = Float(Double(j) - 0.5 + frac)
+        }
+        // Keep it monotonic and in range.
+        for v in 1..<256 { lut[v] = max(lut[v], lut[v - 1]) }
+        return lut.map { max(0, min(255, $0)) }
     }
 }
